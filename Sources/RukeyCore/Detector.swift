@@ -92,7 +92,13 @@ public final class Detector: @unchecked Sendable {
             ? LayoutConverter.toEnglish(word)
             : LayoutConverter.toRussian(word)
         let isCurrentValid = fullWord
-            ? sourceTrie.contains(word) || customDictionary.contains(word)
+            // The boundary arm asks the same question as the on-the-fly arm:
+            // "does this typing start a valid word of the source language?".
+            // Exact membership would let the boundary path replace a typing
+            // the on-the-fly path protects — "abys" starts the English word
+            // "abyss", so the mid-word flip refuses it, while the boundary
+            // path would rewrite it into the Russian "фины".
+            ? sourceTrie.hasPrefix(word) || customDictionary.contains(word)
             : sourceTrie.hasPrefix(word) || customDictionary.isPrefixOfKnown(word)
         let taughtTarget = fullWord ? false : customDictionary.isPrefixOfKnown(converted)
         let isConvertedValid = fullWord
@@ -218,28 +224,50 @@ public final class Detector: @unchecked Sendable {
         // `"ntcn"` is complete, yet excluding `"ntcnbhjdfnm"` must stop it here too,
         // or the same typing converts on this path and is blocked on the run path.
         guard !wordFilter.isPrefixOfExcluded(core) else { return nil }
+        // The core of a token with interior punctuation is the whole token, so
+        // the typed word — the trailing run — is a different string: excluding
+        // `"jnftn"` must block `"hf,jnftn"` here too, the same way it blocks
+        // the bare `"jnftn"` on the run path. An empty run is never a prefix,
+        // so this gate is inert for every token that ends in punctuation.
+        guard !wordFilter.isPrefixOfExcluded(LayoutConverter.trailingScriptRun(of: token))
+        else { return nil }
         guard let bufferLang = LayoutConverter.detectAlphabet(core) else { return nil }
 
         func convert(_ text: String, _ lang: Language) -> String {
             lang == .russian ? LayoutConverter.toEnglish(text) : LayoutConverter.toRussian(text)
         }
-        // Exact membership, both arms, widened with the taught words. This is the
-        // punctuated path's third decision site and it must agree with the run
-        // path's boundary arm about the same typing — so it takes `contains`, not
-        // `isPrefixOfKnown`: prefix protection belongs on the on-the-fly arm only,
-        // where the word is still being typed. Adding it here instead would make
-        // this path *stricter* than the boundary path (with `ghbdtnabc` taught,
-        // `ghbdtn` converts but `ghbdtn!` would not), which is the cross-path
-        // disagreement review focus #5 forbids.
+        // The target side asks for exact membership, both arms, widened with the
+        // taught words. This is the punctuated path's third decision site and it
+        // must agree with the run path's boundary arm about the same typing —
+        // so it takes `contains`, not `isPrefixOfKnown`: prefix protection
+        // belongs on the on-the-fly arm only, where the word is still being
+        // typed. Adding it here instead would make this path *stricter* than the
+        // boundary path (with `ghbdtnabc` taught, `ghbdtn` converts but
+        // `ghbdtn!` would not), which is the cross-path disagreement review
+        // focus #5 forbids.
         func contains(_ text: String, _ lang: Language) -> Bool {
             lang == .russian
                 ? ruTrie.contains(text) || customDictionary.contains(text)
                 : enTrie.contains(text) || customDictionary.contains(text)
         }
 
+        // The source side asks the same question as the run path's boundary
+        // arm: "does this typing start a valid word of the source language?".
+        // Exact membership here would let this path replace a typing the run
+        // path protects — `"cel,"` starts the English word "cell", so the run
+        // path leaves it alone while this path would rewrite it into "суд,".
+        func startsAWord(_ text: String, _ lang: Language) -> Bool {
+            lang == .russian
+                ? ruTrie.hasPrefix(text) || customDictionary.contains(text)
+                : enTrie.hasPrefix(text) || customDictionary.contains(text)
+        }
+
         // H1 must fail for H2 to be considered. Valid words do reach this path
         // (`evaluateFullWord` falls through to it whenever `decisionIfMistyped`
-        // returns nil); this guard, not the caller, is what stops them.
+        // returns nil); this guard, not the caller, is what stops them. Exact
+        // membership, not prefix: H1 below converts the *whole* token (`",fu"`
+        // → `"баг"`), and "fu" is a prefix of many English words, so the
+        // prefix test belongs to the H2 rewrite only.
         guard !contains(core, bufferLang) else { return nil }
 
         // H1: faithful conversion of the entire token.
@@ -254,6 +282,11 @@ public final class Detector: @unchecked Sendable {
                 triggerRule: "full_word_punct_faithful"
             )
         }
+
+        // H2 rewrites only the core, so a core that starts a real source word
+        // must be protected: `"cel,"` starts "cell" and must not become
+        // `"суд,"`. H1 has already had its chance above.
+        guard !startsAWord(core, bufferLang) else { return nil }
 
         // H2: core conversion with verbatim edges.
         let coreConverted = LayoutConverter.stripSurroundingPunctuation(

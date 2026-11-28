@@ -10,15 +10,16 @@ import SwiftUI
 ///
 /// Both tab writers use the app's one `exclude.json` path: re-read the file,
 /// merge the changed field into that fresh copy, and persist the whole struct
-/// with `RukeyConfig.write` — never a snapshot write — so a write from this
+/// with `RukeyConfig.update` — never a snapshot write — so a write from this
 /// window cannot drop a field another editor (the learning controller, the
-/// menu's `Убрать`) has just written. The live `SettingsState` is updated in
-/// the same call, so no part of the GUI reads a stale settings copy.
+/// menu's `Убрать`) has just written. Word and bundle changes reach their live
+/// engine objects only after the synchronous write succeeds; scalar settings
+/// stay on the store's debounced path.
 @MainActor
 public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let engine: RukeyEngine
-    /// The GUI's live settings copy; the writers keep it in sync exactly like
-    /// the learning controller's writer does.
+    /// The GUI's live scalar settings; the applications tab seeds its terminal
+    /// checkbox from this copy.
     private let state: SettingsState
     /// The general tab's writer, owned by `AppDelegate` so the menu's
     /// launch-at-login checkbox and the tab share one registration path.
@@ -64,6 +65,10 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         tabs?.selection = tab
         window?.makeKeyAndOrderFront(nil)
+        // `windowWillClose` stops the poll; reopening an already-built window
+        // on the log tab may not fire `LogTab.onAppear` again. `beginLogRefresh`
+        // is idempotent, so start it explicitly.
+        if tab == .log { store.beginLogRefresh() }
         // The app is an accessory (`LSUIElement`): without explicit activation
         // the window would come up behind the frontmost application.
         NSApp.activate(ignoringOtherApps: true)
@@ -75,19 +80,28 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             dictionary: engine.customDictionary,
             strikeStore: engine.strikeStore,
             writer: { [weak self] words in
-                self?.persistExcludedWords(words)
+                self?.persistExcludedWords(words) ?? false
+            },
+            onPersistenceError: { [weak self] message in
+                self?.store.reportPersistenceError(message)
+            },
+            onPersistenceSuccess: { [weak self] in
+                self?.store.clearDirectWriteError()
             })
-        // The model mutates the live monitor itself (that is what applies an
-        // exclusion without a relaunch); these writers persist the same values.
+        // The model persists first; only a successful write reaches the live
+        // monitor, which is what applies an exclusion without a relaunch.
         let appList = AppListModel(
             monitor: engine.secureMonitor,
             picker: AppPicker(),
             excludeTerminals: state.excludeTerminals,
             writer: { [weak self] ids in
-                self?.persistExcludedBundleIDs(ids)
+                self?.persistExcludedBundleIDs(ids) ?? false
             },
             terminalsWriter: { [weak self] enabled in
                 self?.store.excludeTerminals = enabled
+            },
+            onPersistenceError: { [weak self] message in
+                self?.store.reportPersistenceError(message)
             })
         // The tab-selection model; `show(selecting:)` writes it before the
         // window is ordered front, and the `TabView` binds to it.
@@ -115,24 +129,26 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     /// Re-read, merge, write: the file may have been edited since the window's
     /// last action, so the new full word set is merged into a *fresh* copy of
-    /// the config and the whole struct goes to the one writer. The live
-    /// settings copy is updated in the same call.
-    private func persistExcludedWords(_ words: Set<String>) {
-        RukeyConfig.update { $0.excludedWords = words.sorted() }
+    /// the config. The model publishes to the live filter only when this returns
+    /// `true`.
+    private func persistExcludedWords(_ words: Set<String>) -> Bool {
+        store.persistExcludedWords(words)
     }
 
     /// The applications tab's writer, with the same re-read-merge-write
-    /// contract as `persistExcludedWords`. The live monitor was already
-    /// updated by the model — that is what makes the exclusion apply to the
-    /// next keystroke — so this only persists the full set and mirrors the
-    /// fresh file into the live settings copy.
-    private func persistExcludedBundleIDs(_ ids: Set<String>) {
-        RukeyConfig.update { $0.excludedBundleIDs = ids }
+    /// contract as `persistExcludedWords`. The model publishes to the live
+    /// monitor only after this returns `true`.
+    private func persistExcludedBundleIDs(_ ids: Set<String>) -> Bool {
+        store.persistExcludedBundleIDs(ids)
     }
 
     // MARK: - NSWindowDelegate
 
     public func windowWillClose(_ notification: Notification) {
+        // `LogTab.onDisappear` is not guaranteed on window close, and the poll
+        // would otherwise keep reading the log once a second for the rest of
+        // the session.
+        store.endLogRefresh()
         onClose?()
     }
 }

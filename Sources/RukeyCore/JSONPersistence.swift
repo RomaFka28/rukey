@@ -9,6 +9,13 @@ public enum JSONPersistence {
         try JSONDecoder().decode(Value.self, from: Data(contentsOf: url))
     }
 
+    /// True when writing to `url` cannot destroy data the app failed to read:
+    /// a missing file is safe to create, an existing one must decode.
+    public static func isReadable<Value: Decodable>(_ type: Value.Type, from url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return true }
+        return (try? read(type, from: url)) != nil
+    }
+
     public static func write<Value: Encodable>(
         _ value: Value,
         to url: URL,

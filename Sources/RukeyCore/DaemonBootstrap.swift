@@ -12,7 +12,7 @@ public enum RukeyEngineError: Error, Equatable {
 }
 
 /// Builds every collaborator the daemon needs from one `RukeyConfig`, so the
-/// CLI, the tests and (later) the GUI shell all construct the same wiring from
+/// CLI, the tests and the GUI shell all construct the same wiring from
 /// the same source of truth. This is the top of the dependency graph: nothing
 /// here is reachable from the per-keystroke path except through the injected
 /// instances, and every setting the user can change is read here exactly once

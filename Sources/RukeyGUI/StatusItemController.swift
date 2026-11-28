@@ -127,8 +127,8 @@ public final class StatusItemController: NSObject, NSMenuDelegate {
     /// settings window is built from the engine on the first grant.
     private let onOpenSettings: (() -> Void)?
     /// The pre-grant row's action: opens System Settings on the Accessibility
-    /// pane the red status row names (Review Focus 1 / Task 8 row 3). Hidden
-    /// when nil, same guard style as `onOpenSettings`.
+    /// pane the red status row names. Hidden when nil, same guard style as
+    /// `onOpenSettings`.
     private let onOpenAccessibility: (() -> Void)?
     private let onOpenLog: (() -> Void)?
     private let onCheckForUpdates: (() -> Void)?
@@ -214,7 +214,7 @@ public final class StatusItemController: NSObject, NSMenuDelegate {
     /// Menu order is exactly the spec's: status (disabled), current layout, last
     /// correction, learned-word banner, separator, launch-at-login checkbox,
     /// `Настройки…`, `Журнал…`, separator, `Выйти`. While the grant is missing,
-    /// an Accessibility opener follows the status row (Review Focus 1).
+    /// an Accessibility opener follows the status row.
     private func rebuildMenu() {
         guard let model = renderedModel, let menu = statusItem.menu else { return }
         needsRebuild = false
@@ -230,8 +230,8 @@ public final class StatusItemController: NSObject, NSMenuDelegate {
         status.isEnabled = false
         menu.addItem(status)
 
-        // Review Focus 1 / Task 8 row 3: while the grant is missing the settings
-        // window cannot be built, so the menu itself must offer a working button
+        // While the grant is missing the settings window cannot be built, so
+        // the menu itself must offer a working button
         // to the exact System Settings pane the red row names. Hidden when no
         // handler is wired, like `settings.isEnabled` below.
         if model.permission != .granted, onOpenAccessibility != nil {
@@ -358,6 +358,10 @@ public final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func restoreIcon() {
+        // `scheduleOnMain` is a repeating timer; dropping the reference alone
+        // leaves it ticking (and overwriting the icon) for the rest of the
+        // session, and a new flash could no longer cancel it.
+        flashTimer?.invalidate()
         flashTimer = nil
         statusItem.button?.image = Icon.templateImage()
     }

@@ -173,6 +173,11 @@ public struct LayoutConverter: Sendable {
     }
 
     /// Splits a token into verbatim edge punctuation and the letter core.
+    ///
+    /// A token with no letters at all has no core: the whole token is returned
+    /// as the trailing edge, so `core` is empty and a caller that needs letters
+    /// sees none. Returning the punctuation as the core instead would make
+    /// `stripSurroundingPunctuation` hand back a token it was asked to strip.
     public static func splitEdgePunctuation(_ token: String) -> (
         leading: String, core: String, trailing: String
     ) {
@@ -188,7 +193,7 @@ public struct LayoutConverter: Sendable {
             core.removeLast()
         }
         guard !core.isEmpty, let range = token.range(of: core) else {
-            return ("", token, "")
+            return ("", "", token)
         }
         return (
             String(token[..<range.lowerBound]), core, String(token[range.upperBound...])

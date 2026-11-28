@@ -242,6 +242,17 @@ final class RukeyConfigTests: XCTestCase {
         }
     }
 
+    /// A corrupt file must not be replaced by defaults plus one field: the
+    /// user's other settings would be gone with the damage.
+    func testUpdateRefusesToOverwriteACorruptFile() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("exclude-\(UUID().uuidString).json")
+        try "{ broken".write(to: url, atomically: true, encoding: .utf8)
+        let ok = RukeyConfig.update(atFileURL: url) { $0.minPrefixLength = 5 }
+        XCTAssertFalse(ok)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "{ broken")
+    }
+
     func testWriteRoundTripsEveryField() {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("exclude-\(UUID().uuidString).json")

@@ -38,14 +38,75 @@ final class UndoManagerTests: XCTestCase {
         manager.appendToTail("вет")
         let calculation = manager.calculateUndo()
         XCTAssertEqual(calculation?.backspacesNeeded, 6)
-        XCTAssertEqual(calculation?.textToRestore, "ghb")
+        // The tail is on screen and the erase removes it, so it must come back
+        // with the restored word — otherwise the characters typed after the
+        // correction are silently deleted.
+        XCTAssertEqual(calculation?.textToRestore, "ghbвет")
         // The undo must switch back the layout the text actually came from.
         XCTAssertEqual(calculation?.originalLanguage, .english)
         // A tail can also arrive at record time — the space-triggered correction
         // passes the space through — and it counts toward the erase too.
         let recorded = RukeyUndoManager()
         recorded.recordCorrection(decision(), appendedTail: " ")
-        XCTAssertEqual(recorded.calculateUndo()?.backspacesNeeded, 4)
+        let recordedCalculation = recorded.calculateUndo()
+        XCTAssertEqual(recordedCalculation?.backspacesNeeded, 4)
+        // The space is restored with the word: the user's next word must not
+        // end up glued to the restored one.
+        XCTAssertEqual(recordedCalculation?.textToRestore, "ghb ")
+    }
+
+    /// One Backspace deletes one grapheme, so an emoji in the tail must count
+    /// as one press; counting UTF-16 units would erase seven extra characters
+    /// before the emoji.
+    func testEmojiTailCountsAsOneBackspace() {
+        let manager = RukeyUndoManager()
+        manager.recordCorrection(decision())
+        manager.appendToTail("👨‍👩‍👧")
+        let calculation = manager.calculateUndo()
+        XCTAssertEqual(calculation?.backspacesNeeded, 4) // "при" + one emoji
+        XCTAssertEqual(calculation?.textToRestore, "ghb👨‍👩‍👧")
+    }
+
+    func testCombiningTailMergesWithConvertedTextForBackspaceCount() {
+        let manager = RukeyUndoManager()
+        manager.recordCorrection(decision())
+        manager.appendToTail("\u{301}")
+        let calculation = manager.calculateUndo()
+        // The accent joins the final "и" on screen, so the combined text still
+        // has three graphemes rather than four separately counted pieces.
+        XCTAssertEqual(calculation?.backspacesNeeded, 3)
+        XCTAssertEqual(calculation?.textToRestore, "ghb\u{301}")
+    }
+
+    func testCombiningTailAtTailLimitMergesWithConvertedText() {
+        let manager = RukeyUndoManager()
+        let convertedText = String(repeating: "я", count: 64)
+        manager.recordCorrection(decision(converted: convertedText))
+        manager.appendToTail("\u{301}")
+        // The accent merges with the 64th "я": the final screen text is exactly
+        // 64 graphemes, so the undo must survive the valve.
+        XCTAssertTrue(manager.canUndo)
+        let calculation = manager.calculateUndo()
+        XCTAssertEqual(calculation?.backspacesNeeded, 64)
+        XCTAssertEqual(calculation?.textToRestore, "ghb\u{301}")
+    }
+
+    func testSpaceThatTriggeredTheCorrectionIsRestored() {
+        let manager = RukeyUndoManager()
+        manager.recordCorrection(
+            CorrectionDecision(
+                originalText: "ghbdtn",
+                convertedText: "привет",
+                sourceLanguage: .english,
+                targetLanguage: .russian,
+                triggerRule: "full_word_en_to_ru"
+            ),
+            appendedTail: " "
+        )
+        let calculation = manager.calculateUndo()
+        // "привет " is six characters plus the space: seven backspaces.
+        XCTAssertEqual(calculation?.backspacesNeeded, 7)
+        XCTAssertEqual(calculation?.textToRestore, "ghbdtn ")
     }
 
     func testTailAccumulatesAcrossSeveralAppends() {
@@ -126,18 +187,18 @@ final class UndoManagerTests: XCTestCase {
         XCTAssertEqual(manager.lastUndone?.original, "ghb")
         XCTAssertEqual(manager.lastUndone?.converted, "при")
         // "The most recently undone pair": neither a later correction nor a
-        // clear retracts it — Task 7's learning reads it through this API.
+        // clear retracts it — the learning controller reads it through this API.
         manager.recordCorrection(decision(original: "руддщ", converted: "hello"))
         XCTAssertEqual(manager.lastUndone?.original, "ghb")
         manager.clear()
         XCTAssertEqual(manager.lastUndone?.original, "ghb")
     }
 
-    func testBackspacesUseUTF16Length() {
+    func testBackspacesCountGraphemesNotUTF16Units() {
         let manager = RukeyUndoManager()
         manager.recordCorrection(decision(original: "ghb", converted: "🙂"))
         manager.appendToTail("😀")
-        // Each emoji is two UTF-16 units.
-        XCTAssertEqual(manager.calculateUndo()?.backspacesNeeded, 4)
+        // One Backspace deletes one emoji, even though each is two UTF-16 units.
+        XCTAssertEqual(manager.calculateUndo()?.backspacesNeeded, 2)
     }
 }

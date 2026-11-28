@@ -19,10 +19,8 @@ public final class BufferManager: @unchecked Sendable {
 
     public func append(contentsOf text: String) {
         lock.withLock {
-            for char in text {
-                guard buffer.count < Self.maxLength else { break }
-                buffer.append(char)
-            }
+            buffer.append(contentsOf: text)
+            if buffer.count > Self.maxLength { buffer = String(buffer.suffix(Self.maxLength)) }
         }
     }
 

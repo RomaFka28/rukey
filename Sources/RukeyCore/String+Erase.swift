@@ -3,9 +3,10 @@ import Foundation
 public extension String {
     /// Authoritative number of Backspace presses needed to erase this string.
     ///
-    /// `FixEngine.sendBackspace` erases per press while `insertUnicodeString`
-    /// writes UTF-16 code units, so erase length must be `utf16.count` — not
-    /// `count` (grapheme clusters), which undercounts emoji/ZWJ sequences.
-    /// Identical to `count` for ASCII/BMP text.
-    var utf16EraseLength: Int { utf16.count }
+    /// One Backspace press deletes one grapheme cluster, not one UTF-16 code
+    /// unit: Cocoa text views delete the whole emoji/ZWJ/combining sequence on
+    /// a single `deleteBackward`. Counting `utf16` here over-deleted the text
+    /// before an emoji (a family emoji is one grapheme but eight UTF-16 units).
+    /// Identical to `utf16.count` for ASCII/BMP text.
+    var erasePressCount: Int { count }
 }

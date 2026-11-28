@@ -11,8 +11,9 @@ public final class DictionaryLoader: Sendable {
     }
 
     /// Loads a Trie from a resource text file containing newline-delimited words.
-    /// The throwing variant reports misses through `LogBuffer`; the silent
-    /// variant below returns an empty trie and is what production callers use.
+    /// The throwing variant below throws on a missing/unreadable resource; the
+    /// non-throwing variant logs the miss and returns an empty trie — that is
+    /// what production callers use.
     public func loadTrieThrowing(fromResource name: String, withExtension ext: String = "txt") throws -> Trie {
         guard let url = Bundle.module.url(forResource: name, withExtension: ext) else {
             throw LoadError.resourceNotFound("\(name).\(ext)")

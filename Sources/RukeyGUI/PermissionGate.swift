@@ -72,13 +72,24 @@ public final class PermissionGate {
     }
 
     /// Opens System Settings → Privacy & Security → Accessibility.
+    ///
+    /// This is the one path both the menu row and the settings window use, so
+    /// callers never have to construct a gate just to reach the pane.
     /// - Returns: whether the system accepted the open request.
     @discardableResult
-    public func openSystemSettings() -> Bool {
+    public static func openAccessibilitySettings() -> Bool {
         guard
             let url = URL(
                 string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         else { return false }
         return NSWorkspace.shared.open(url)
+    }
+
+    /// Instance entry point for callers that already hold a gate; delegates to
+    /// the same static path so both routes open the exact same pane.
+    /// - Returns: whether the system accepted the open request.
+    @discardableResult
+    public func openSystemSettings() -> Bool {
+        Self.openAccessibilitySettings()
     }
 }

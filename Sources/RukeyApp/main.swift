@@ -7,44 +7,46 @@ private nonisolated(unsafe) var sharedTapManager: EventTapManager?
 @main
 struct RukeyMain {
  static func main() {
-  let args = CommandLine.arguments
+  let cliArguments: CLIArguments
+  switch CLIArguments.parse(Array(CommandLine.arguments.dropFirst())) {
+  case .success(let parsed):
+   cliArguments = parsed
+  case .failure(let error):
+   FileHandle.standardError.write(Data("Error: \(error)\nUse --help for usage.\n".utf8))
+   exit(2)
+  }
 
-  if args.contains("--help") || args.contains("-h") {
+  if cliArguments.help {
    printHelp()
    exit(0)
   }
 
-  if args.contains("--check-permissions") {
+  let instanceLock: SingleInstanceLock
+  do {
+   instanceLock = try SingleInstanceLock.acquire()
+  } catch {
+   FileHandle.standardError.write(Data("Error: \(error.localizedDescription)\n".utf8))
+   exit(1)
+  }
+  defer { instanceLock.close() }
+
+  if cliArguments.checkPermissions {
    let trusted = EventTapManager.checkAccessibilityPermissions(prompt: false)
    print("Accessibility Trusted: \(trusted)")
    exit(trusted ? 0 : 1)
   }
 
-  if args.contains("--test-conversion") {
+  if cliArguments.testConversion {
    runSampleConversions()
    exit(0)
   }
 
-  let verbose = args.contains("--verbose") || args.contains("-v")
-  let excludeTerminalsFlag = args.contains("--exclude-terminals")
-
-  var extraBundleIDs: [String] = []
-  var i = 0
-  while i < args.count {
-    if args[i] == "--exclude-bundle", i + 1 < args.count {
-      extraBundleIDs.append(args[i + 1])
-      i += 2
-    } else if args[i] == "--exclude-bundle" {
-      print("⚠️ [Rukey] Flag --exclude-bundle requires a value; ignoring.")
-      i += 1
-    } else {
-      i += 1
-    }
-  }
+  let verbose = cliArguments.verbose
+  let excludeTerminalsFlag = cliArguments.excludeTerminals
 
   let config = RukeyConfig.load(
     excludeTerminalsFlag: excludeTerminalsFlag,
-    extraBundleIDs: extraBundleIDs,
+    extraBundleIDs: cliArguments.excludedBundleIDs,
     verbose: verbose
   )
   let excludeTerminals = config.excludeTerminals
@@ -94,9 +96,11 @@ struct RukeyMain {
    thresholdProvider: { config.autoLearnThreshold },
    notifyProvider: { config.notifyOnEveryUndo },
    configWriter: { words in
-    var updated = config
-    updated.excludedWords = words.sorted()
-    RukeyConfig.write(updated, to: RukeyConfig.configFileURL, logBuffer: LogBuffer.shared)
+    // Re-read before mutating: the GUI may have written settings since this
+    // process started, and writing the startup snapshot back would drop them.
+    saveLearnedWords(
+      words, excludeTerminalsFlag: excludeTerminalsFlag,
+      extraBundleIDs: cliArguments.excludedBundleIDs)
    }
   )
   tapManager.onCorrection = { decision in
@@ -132,21 +136,58 @@ struct RukeyMain {
   print("Press Ctrl+C to stop.")
 
   // Handle clean termination: wake the main run loop so we can stop the tap cleanly.
-  signal(SIGINT) { _ in
-   CFRunLoopStop(CFRunLoopGetMain())
-  }
-  signal(SIGTERM) { _ in
-   CFRunLoopStop(CFRunLoopGetMain())
-  }
+  //
+  // The signals are handled by Dispatch sources, not by C signal handlers:
+  // `CFRunLoopStop` is not async-signal-safe, and calling it from a handler
+  // can leave the run loop in an inconsistent state.
+  let signalSources = installSignalHandlers()
 
   sharedTapManager = tapManager
 
   // Run CFRunLoop
   CFRunLoopRun()
 
+  for source in signalSources { source.cancel() }
   sharedTapManager?.stop()
   sharedTapManager = nil
   print("\n👋 Rukey stopped. Goodbye!")
+ }
+
+ /// Persists one learned exclusion without dropping settings another editor
+ /// wrote after launch. Launch flags stay merged into the fresh config read.
+ static func saveLearnedWords(
+  _ words: Set<String>,
+  excludeTerminalsFlag: Bool,
+  extraBundleIDs: [String],
+  atFileURL url: URL = RukeyConfig.configFileURL,
+  reportError: @escaping (String) -> Void = { message in
+   FileHandle.standardError.write(Data("Error: \(message)\n".utf8))
+  }
+ ) -> Bool {
+  let saved = RukeyConfig.update(
+   excludeTerminalsFlag: excludeTerminalsFlag, extraBundleIDs: extraBundleIDs,
+   atFileURL: url
+  ) { $0.excludedWords = words.sorted() }
+  guard saved else {
+   reportError("Could not save learned words to \(url.path).")
+   return false
+  }
+  return true
+ }
+
+ /// Watches SIGINT and SIGTERM on the main queue and stops the main run loop,
+ /// so Ctrl+C and `kill` both shut the daemon down cleanly.
+ static func installSignalHandlers() -> [DispatchSourceSignal] {
+  [SIGINT, SIGTERM].map { number in
+   // A dispatch source observes the signal but does not replace its default
+   // action: without SIG_IGN the kernel still terminates the process, and the
+   // handler below (CFRunLoopStop → tap.stop) never runs.
+   signal(number, SIG_IGN)
+   let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+   source.setEventHandler { CFRunLoopStop(CFRunLoopGetMain()) }
+   source.resume()
+   return source
+  }
  }
 
  static func printHelp() {
@@ -195,7 +236,11 @@ struct RukeyMain {
   ]
 
   for (word, lang) in samples {
-   let decision = detector.evaluate(buffer: word, currentLanguage: lang)
+   // Whole words: the boundary path is the one that judges a finished word.
+   // `evaluate` is the mid-word arm and its 3-completions guard rejects
+   // "hello" (only one dictionary word starts with it), so it would report a
+   // correct conversion as "Kept as is".
+   let decision = detector.evaluateFullWord(buffer: word, currentLanguage: lang)
    if let d = decision {
     print(
      "Input: '\(word)' [\(lang.rawValue)] -> Corrected to '\(d.convertedText)' [\(d.targetLanguage.rawValue)] (rule: \(d.triggerRule))"

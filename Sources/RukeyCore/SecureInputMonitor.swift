@@ -121,11 +121,10 @@ public final class SecureInputMonitor: @unchecked Sendable {
     return false
   }
 
-  /// Checks if the frontmost active application is in the excluded list or is secure.
-  public func shouldBypassForActiveApplication() -> Bool {
-    if isSecureInputActive() {
-      return true
-    }
-    return shouldBypass(bundleID: cachedFrontmostBundleID(), secureInput: false)
+  /// True when the frontmost application is excluded. Deliberately separate
+  /// from the Secure Input check: the tap keeps handling Option in an excluded
+  /// app, while Secure Input must disable it too.
+  public func shouldBypassForExcludedApplication() -> Bool {
+    shouldBypass(bundleID: cachedFrontmostBundleID(), secureInput: false)
   }
 }

@@ -8,10 +8,10 @@ import Foundation
 /// (`UndoLearningController`), so this type stays free of the settings it would
 /// otherwise have to be rebuilt to change.
 ///
-/// `registerUndo` is the writer that grows the table; `removeAll` and
-/// `removeAllKeys(for:)` only shrink it. Every mutation persists immediately —
-/// a restart must not resurrect a count the user cleared, or the word could
-/// never be learned again.
+/// `registerUndo` is the writer that grows the table; `removeAll`,
+/// `remove(key:)` and `remove(keys:)` only shrink it. Every mutation persists
+/// immediately — a restart must not resurrect a count the user cleared, or the
+/// word could never be learned again.
 public final class StrikeStore: @unchecked Sendable {
     // `@unchecked Sendable` is sound because `lock` guards every access to the
     // strike table, so the only mutable state is reachable solely inside
@@ -55,45 +55,81 @@ public final class StrikeStore: @unchecked Sendable {
     }
 
     /// Records one undo for `key`, persists the new count, and returns it.
+    /// Returns `nil` without changing memory when persistence fails.
     @discardableResult
-    public func registerUndo(key: String) -> Int {
+    public func registerUndo(key: String) -> Int? {
         lock.withLock {
             let count = (strikesByKey[key] ?? 0) + 1
-            strikesByKey[key] = count
-            persist()
+            var candidate = strikesByKey
+            candidate[key] = count
+            guard persist(candidate) else { return nil }
+            strikesByKey = candidate
             return count
         }
     }
 
-    /// Clears every count and persists the empty table.
-    public func removeAll() {
+    /// Clears every count and persists the empty table. Returns `false` without
+    /// changing memory when persistence fails.
+    @discardableResult
+    public func removeAll() -> Bool {
         lock.withLock {
-            strikesByKey.removeAll()
-            persist()
+            guard persist([:]) else { return false }
+            strikesByKey = [:]
+            return true
         }
     }
 
-    /// Clears every key starting with `prefix` and persists the result.
-    public func removeAllKeys(for prefix: String) {
+    /// Clears the count of exactly `key` and persists the result. Returns `false`
+    /// without changing memory when persistence fails.
+    ///
+    /// Exact, not prefix: removing the excluded word `gh` must not reset the
+    /// counts of `ghbdtn`/`ghbdt`, or those words can never be learned again.
+    /// `removeAll()` is the way to clear everything.
+    @discardableResult
+    public func remove(key: String) -> Bool {
+        remove(keys: [key])
+    }
+
+    /// Clears exactly the counts named by `keys` in one persisted operation.
+    /// Returns `false` without changing memory when persistence fails.
+    ///
+    /// Exact, not prefix: removing the excluded word `gh` must not reset the
+    /// counts of `ghbdtn`/`ghbdt`, or those words can never be learned again.
+    @discardableResult
+    public func remove(keys: Set<String>) -> Bool {
         lock.withLock {
-            strikesByKey = strikesByKey.filter { !$0.key.hasPrefix(prefix) }
-            persist()
+            var candidate = strikesByKey
+            for key in keys {
+                candidate.removeValue(forKey: key)
+            }
+            guard persist(candidate) else { return false }
+            strikesByKey = candidate
+            return true
         }
     }
 
-    /// Writes the counts. Called under `lock` so two concurrent saves cannot
-    /// interleave. A failed write is reported rather than swallowed: counts that
-    /// silently do not survive a restart are worse than counts the user knows are
-    /// missing.
-    private func persist() {
+    /// Writes the candidate counts. Called under `lock` so two concurrent saves
+    /// cannot interleave. A failed write is reported rather than swallowed: counts
+    /// that silently do not survive a restart are worse than counts the user knows
+    /// are missing.
+    private func persist(_ strikes: [String: Int]) -> Bool {
+        guard JSONPersistence.isReadable(FileShape.self, from: fileURL) else {
+            logBuffer.log(
+                "Не перезаписываю \(fileURL.path): существующий файл не читается. "
+                    + "Счётчики в памяти сохранены не будут.",
+                level: .error)
+            return false
+        }
         do {
-            try JSONPersistence.write(FileShape(strikes: strikesByKey), to: fileURL)
+            try JSONPersistence.write(FileShape(strikes: strikes), to: fileURL)
+            return true
         } catch {
             logBuffer.log(
                 "Could not save undo counts to \(fileURL.path): "
                     + "\(error.localizedDescription)",
                 level: .warn
             )
+            return false
         }
     }
 

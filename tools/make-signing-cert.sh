@@ -44,7 +44,6 @@ set -euo pipefail
 
 IDENTITY_NAME="Rukey Local Signing"
 LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
-KEY_PEM="/tmp/rukey-key.pem"
 CERT_PEM="/tmp/rukey-cert.pem"
 
 # All identities matching the name, whether trusted or not.
@@ -69,7 +68,8 @@ fi
 if [ -z "$(identity_hash_any)" ]; then
   echo "Generating self-signed code-signing certificate '$IDENTITY_NAME'..." >&2
   umask 077
-  rm -f "$KEY_PEM" "$CERT_PEM"
+  KEY_PEM="$(mktemp "${TMPDIR:-/tmp}/rukey-key.XXXXXX")"
+  rm -f "$CERT_PEM"
   if ! openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "$KEY_PEM" -out "$CERT_PEM" -days 3650 \
     -subj "/CN=$IDENTITY_NAME" \

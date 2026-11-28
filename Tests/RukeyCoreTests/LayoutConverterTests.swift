@@ -41,4 +41,15 @@ final class LayoutConverterTests: XCTestCase {
         XCTAssertEqual(parts.core, "fu")
         XCTAssertEqual(parts.trailing, "!")
     }
+
+    /// The trailing token is what the boundary path judges, so its whitespace
+    /// behaviour is load-bearing: a trailing space ends the word, and an emoji
+    /// does not.
+    func testTrailingTokenKeepsPunctuationAndEmoji() {
+        XCTAssertEqual(LayoutConverter.trailingToken(of: "ghbdtn "), "")
+        XCTAssertEqual(LayoutConverter.trailingToken(of: "hello world"), "world")
+        XCTAssertEqual(LayoutConverter.trailingToken(of: "ghbdtn,"), "ghbdtn,")
+        XCTAssertEqual(LayoutConverter.trailingToken(of: "a🙂b"), "a🙂b")
+        XCTAssertEqual(LayoutConverter.trailingToken(of: ""), "")
+    }
 }

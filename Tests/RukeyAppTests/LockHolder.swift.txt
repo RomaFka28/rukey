@@ -1,0 +1,20 @@
+import Darwin
+import Foundation
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+guard arguments.count == 1 else {
+    FileHandle.standardError.write(Data("usage: lock-holder <path>\n".utf8))
+    exit(2)
+}
+
+do {
+    let lock = try SingleInstanceLock.acquire(fileURL: URL(fileURLWithPath: arguments[0]))
+    withExtendedLifetime(lock) {
+        print("acquired")
+        fflush(stdout)
+        while true { sleep(1) }
+    }
+} catch {
+    FileHandle.standardError.write(Data("\(error)\n".utf8))
+    exit(1)
+}

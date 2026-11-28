@@ -34,7 +34,7 @@ struct RukeyMeasureMain {
     }
 
     static func testTrie() {
-        print("\n[1/7] Testing Trie...")
+        print("\n[1/9] Testing Trie...")
         let trie = Trie()
         check(!trie.contains("hello"))
         check(!trie.hasPrefix("hel"))
@@ -55,7 +55,7 @@ struct RukeyMeasureMain {
     }
 
     static func testLayoutConverter() {
-        print("\n[2/7] Testing LayoutConverter...")
+        print("\n[2/9] Testing LayoutConverter...")
         // EN -> RU
         check(
             LayoutConverter.toRussian("ghbdtn") == "привет",
@@ -76,7 +76,7 @@ struct RukeyMeasureMain {
     }
 
     static func testDetector() {
-        print("\n[3/7] Testing Detector (On-The-Fly Prefix Logic)...")
+        print("\n[3/9] Testing Detector (On-The-Fly Prefix Logic)...")
         let loader = DictionaryLoader.shared
         let enTrie = loader.loadTrie(fromResource: "words_en")
         let ruTrie = loader.loadTrie(fromResource: "words_ru")
@@ -159,7 +159,7 @@ struct RukeyMeasureMain {
     }
 
     static func testUndoManager() {
-        print("\n[4/7] Testing UndoManager...")
+        print("\n[4/9] Testing UndoManager...")
         let undo = RukeyUndoManager()
 
         let decision = CorrectionDecision(
@@ -189,7 +189,7 @@ struct RukeyMeasureMain {
     }
 
     static func testSecureInput() {
-        print("\n[5/7] Testing SecureInput & App Exclusions...")
+        print("\n[5/9] Testing SecureInput & App Exclusions...")
         let monitor = SecureInputMonitor()
         check(SecureInputMonitor.terminalBundleIDs.contains("com.apple.Terminal"))
         check(SecureInputMonitor.securitySensitiveBundleIDs.contains("org.keepassxc.keepassxc"))
@@ -201,7 +201,7 @@ struct RukeyMeasureMain {
     }
 
     static func testBenchmark() {
-        print("\n[6/7] Benchmarking KeyDown Latency (Trie + Layout conversion)...")
+        print("\n[6/9] Benchmarking KeyDown Latency (Trie + Layout conversion)...")
         let loader = DictionaryLoader.shared
         let enTrie = loader.loadTrie(fromResource: "words_en")
         let ruTrie = loader.loadTrie(fromResource: "words_ru")

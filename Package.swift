@@ -45,5 +45,10 @@ let package = Package(
             name: "RukeyGUITests",
             dependencies: ["RukeyGUI", "RukeyCore"]
         ),
+        .testTarget(
+            name: "RukeyAppTests",
+            dependencies: ["RukeyApp", "RukeyCore"],
+            exclude: ["LockHolder.swift.txt"]
+        ),
     ]
 )
