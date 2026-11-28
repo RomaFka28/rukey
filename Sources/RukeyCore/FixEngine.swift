@@ -82,7 +82,16 @@ public final class FixEngine: @unchecked Sendable {
             if backspaces > 0 {
                 eventSender.sendBackspace(count: backspaces)
             }
-            inputSourceManager.apply(language: language)
+            if !inputSourceManager.apply(language: language) {
+                // The text still lands correctly — it is inserted as Unicode —
+                // but the physical layout stayed on the old one, so the next
+                // word would be typed in the wrong layout. Say so instead of
+                // failing silently.
+                LogBuffer.shared.log(
+                    "Не удалось переключить раскладку на \(language.rawValue): "
+                        + "текст вставлен, но раскладка осталась прежней.",
+                    level: .warn)
+            }
             eventSender.insertUnicodeString(text)
         }
     }

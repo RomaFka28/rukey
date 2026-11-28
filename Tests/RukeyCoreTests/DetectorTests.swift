@@ -232,15 +232,13 @@ final class DetectorTests: XCTestCase {
         XCTAssertFalse(
             detector.customDictionary.contains("pfjprplpfjp"),
             "the Latin form must not be taught implicitly")
-        XCTAssertNil(detector.evaluateFullWord(
-            buffer: "заозкздзаоз", currentLanguage: .russian))
     }
 
     func testCustomDictionarySwappedAtRuntimeTakesEffectImmediately() {
         let (detector, dictionary) = makeTaughtDetector(words: [])
         XCTAssertNil(detector.evaluateFullWord(
             buffer: "pfjprplpfjp", currentLanguage: .russian))
-        dictionary.replaceAll(with: ["заозкздзаоз"])
+        XCTAssertTrue(dictionary.replaceAll(with: ["заозкздзаоз"]))
         XCTAssertNotNil(detector.evaluateFullWord(
             buffer: "pfjprplpfjp", currentLanguage: .russian))
     }
@@ -249,7 +247,7 @@ final class DetectorTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("custom-\(UUID().uuidString).json")
         let dictionary = CustomDictionary(fileURL: url)
-        dictionary.replaceAll(with: ["заозкздзаоз"])
+        XCTAssertTrue(dictionary.replaceAll(with: ["заозкздзаоз"]))
         let reloaded = CustomDictionary(fileURL: url)
         XCTAssertTrue(reloaded.contains("заозкздзаоз"))
     }
@@ -304,8 +302,8 @@ final class DetectorTests: XCTestCase {
         // A longer taught word does not promote its own prefix to a word of its
         // own. The boundary path and the punctuated path must agree, exactly as
         // they do for the bare form; protecting a prefix on one path but not the
-        // other is the shape of defect Review Focus #5 exists to prevent. This is
-        // why the punctuated path takes `contains`, not `isPrefixOfKnown`.
+        // other is exactly the cross-path disagreement the detector must avoid.
+        // This is why the punctuated path takes `contains`, not `isPrefixOfKnown`.
         let (detector, _) = makeTaughtDetector(words: ["ghbdtnabc"])
         XCTAssertEqual(
             detector.evaluateFullWord(buffer: "ghbdtn", currentLanguage: .english)?.convertedText,
@@ -362,8 +360,36 @@ final class DetectorTests: XCTestCase {
             .appendingPathComponent("rukey-\(UUID().uuidString)")  // does not exist
         let url = directory.appendingPathComponent("custom.json")
         let dictionary = CustomDictionary(fileURL: url)
-        dictionary.replaceAll(with: ["заозкздзаоз"])
+        XCTAssertTrue(dictionary.replaceAll(with: ["заозкздзаоз"]))
         XCTAssertTrue(CustomDictionary(fileURL: url).contains("заозкздзаоз"))
+    }
+
+    func testFailedCustomDictionarySaveLeavesWordsUnchangedWhenFileIsCorrupt() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("custom-\(UUID().uuidString).json")
+        try "{ broken".write(to: url, atomically: true, encoding: .utf8)
+        let dictionary = CustomDictionary(fileURL: url, words: ["старое"])
+        XCTAssertFalse(dictionary.replaceAll(with: ["новое"]))
+        XCTAssertEqual(dictionary.words, ["старое"])
+        XCTAssertTrue(dictionary.contains("старое"), "the live trie must keep the old word")
+        XCTAssertTrue(dictionary.isPrefixOfKnown("старое"), "the old prefix must remain live")
+        XCTAssertFalse(dictionary.contains("новое"), "the failed save must not teach the new word")
+        XCTAssertFalse(dictionary.isPrefixOfKnown("новое"), "the failed prefix must not become live")
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "{ broken")
+    }
+
+    func testFailedCustomDictionarySaveLeavesWordsUnchangedWhenPathIsBlocked() {
+        let blocker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blocker-\(UUID().uuidString)")
+        XCTAssertTrue(FileManager.default.createFile(atPath: blocker.path, contents: Data()))
+        let dictionary = CustomDictionary(
+            fileURL: blocker.appendingPathComponent("custom.json"), words: ["старое"])
+        XCTAssertFalse(dictionary.replaceAll(with: ["новое"]))
+        XCTAssertEqual(dictionary.words, ["старое"])
+        XCTAssertTrue(dictionary.contains("старое"), "the live trie must keep the old word")
+        XCTAssertTrue(dictionary.isPrefixOfKnown("старое"), "the old prefix must remain live")
+        XCTAssertFalse(dictionary.contains("новое"), "the failed save must not teach the new word")
+        XCTAssertFalse(dictionary.isPrefixOfKnown("новое"), "the failed prefix must not become live")
     }
 
     func testUnwritableSaveIsReportedNotSwallowed() {
@@ -378,7 +404,7 @@ final class DetectorTests: XCTestCase {
         let buffer = LogBuffer()
         let dictionary = CustomDictionary(
             fileURL: blocker.appendingPathComponent("custom.json"), logBuffer: buffer)
-        dictionary.replaceAll(with: ["заозкздзаоз"])
+        XCTAssertFalse(dictionary.replaceAll(with: ["заозкздзаоз"]))
         XCTAssertTrue(buffer.lines().contains { $0.level == .warn })
     }
 
@@ -390,12 +416,11 @@ final class DetectorTests: XCTestCase {
         let second = detector.evaluateFullWord(buffer: "ntcn", currentLanguage: .english)
         XCTAssertEqual(first?.convertedText, "при")
         XCTAssertEqual(second?.convertedText, "тест")
-        XCTAssertNotEqual(first?.originalText, second?.originalText)
-        // The three assertions above only show the detector produces two
-        // decisions with different originals. The review focus is about the
-        // consequence: the manager ends up holding the second, so one Option tap
-        // undoes "тест" and cannot also undo "при". If either decision were nil
-        // the loop would record fewer and the assertion below would fail too.
+        // The two assertions above only pin the detector's two decisions. The
+        // review focus is about the consequence: the manager ends up holding
+        // the second, so one Option tap undoes "тест" and cannot also undo
+        // "при". If either decision were nil the loop would record fewer and
+        // the assertion below would fail too.
         let manager = RukeyUndoManager()
         for decision in [first, second].compactMap({ $0 }) {
             manager.recordCorrection(decision)

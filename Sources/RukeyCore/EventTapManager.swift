@@ -52,10 +52,16 @@ public final class EventTapManager: @unchecked Sendable {
       self.secureMonitor.noteFrontmostBundleID(bundleID)
       self.bufferManager.reset()
       self.undoManager.clear()
+      // An Option held across the switch must not fire a tap in the new app.
+      self.optionPressPending = false
+      self.optionUsedInCombination = false
     }
   }
 
   deinit {
+    // The tap callback holds `self` unretained, so a live tap outliving the
+    // manager would call into freed memory.
+    stop()
     if let observer = workspaceObserver {
       NotificationCenter.default.removeObserver(observer)
     }
@@ -118,6 +124,13 @@ public final class EventTapManager: @unchecked Sendable {
 
   private func pass(_ event: CGEvent) -> Unmanaged<CGEvent>? {
     Unmanaged.passRetained(event)
+  }
+
+  private func logCorrection(_ decision: CorrectionDecision) {
+    logger.info(
+      "[Auto-Correct] '\(decision.originalText)' -> '\(decision.convertedText)' "
+        + "(\(decision.sourceLanguage.rawValue) -> \(decision.targetLanguage.rawValue), "
+        + "rule: \(decision.triggerRule))")
   }
 
   // MARK: - Option (Alt) handling
@@ -211,7 +224,7 @@ public final class EventTapManager: @unchecked Sendable {
     }
     if let ws = typedWhitespace {
       fixEngine.executeCorrection(
-        backspacesToErase: decision.originalText.utf16EraseLength,
+        backspacesToErase: decision.originalText.erasePressCount,
         convertedText: decision.convertedText + ws,
         targetLanguage: decision.targetLanguage
       )
@@ -221,17 +234,17 @@ public final class EventTapManager: @unchecked Sendable {
         // Tab/newline move the cursor — undo across them corrupts text.
         undoManager.clear()
       }
-      logger.info(
-        "[Auto-Correct] '\(decision.originalText)' -> '\(decision.convertedText)' "
-          + "(\(decision.sourceLanguage.rawValue) -> \(decision.targetLanguage.rawValue), "
-          + "rule: \(decision.triggerRule))")
+      logCorrection(decision)
       onCorrection?(decision)
       bufferManager.reset()
-      return ws == " "
+      // The whitespace was already inserted as part of `convertedText + ws`,
+      // so the original event must be swallowed for tab/newline too:
+      // returning true only for " " delivered a second newline to the app.
+      return true
     }
     // Triggered by Enter/Tab/Escape/arrows keycode (no text produced).
     fixEngine.executeCorrection(
-      backspacesToErase: decision.originalText.utf16EraseLength,
+      backspacesToErase: decision.originalText.erasePressCount,
       convertedText: decision.convertedText,
       targetLanguage: decision.targetLanguage
     )
@@ -298,17 +311,26 @@ public final class EventTapManager: @unchecked Sendable {
       return pass(event)
     }
 
-    // Check Secure Input & app exclusions
-    if secureMonitor.shouldBypassForActiveApplication() {
-      bufferManager.reset()
-      undoManager.clear()
-      return pass(event)
-    }
-
     let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
     let flags = event.flags
 
-    // Handle Option (Alt) key: toggle layout or undo last auto-correction.
+    // Secure Input is absolute: no text interception and no Option handling
+    // (switching layouts inside a password field would misroute the password).
+    if secureMonitor.isSecureInputActive() {
+      bufferManager.reset()
+      undoManager.clear()
+      // A key-up that ends a held Option can arrive while bypassing; drop the
+      // pending flags or the next real tap would be read as a combination.
+      optionPressPending = false
+      optionUsedInCombination = false
+      return pass(event)
+    }
+
+    // Handle Option (Alt) key before app exclusions: an excluded Terminal must
+    // still get the layout shortcut — the exclusion stops corrections, not the
+    // deliberate Option action. Secure Input was refused above, so the policy
+    // check inside `handleOptionTap` still holds.
+    //
     // NOTE: the event must NEVER be swallowed — returning nil for flagsChanged keyDown
     // while still delivering keyUp desynchronizes the system modifier state and
     // leaves Option stuck down for the rest of the session.
@@ -317,10 +339,44 @@ public final class EventTapManager: @unchecked Sendable {
       return pass(event)
     }
 
+    // App exclusions (Secure Input was handled above): no corrections here.
+    if secureMonitor.shouldBypassForExcludedApplication() {
+      bufferManager.reset()
+      undoManager.clear()
+      optionPressPending = false
+      optionUsedInCombination = false
+      return pass(event)
+    }
+
+    // Extract unicode characters before keycode branches that can reset the
+    // buffer or consume the event.
+    let typedString = extractTypedString(from: event)
+
     // Any real key pressed while Option is held makes this an Option+key combination
     // (e.g. ⌥e → é), not a deliberate Option tap.
     if optionPressPending && type == .keyDown && keyCode != KeyCode.leftOption && keyCode != KeyCode.rightOption {
       optionUsedInCombination = true
+    }
+
+    // Multi-grapheme events are delivered to the app intact; correcting a
+    // trailing run here would swallow characters that never reached the screen.
+    if let typedString, typedString.count > 1 {
+      bufferManager.append(contentsOf: typedString)
+      undoManager.clear()
+      return pass(event)
+    }
+
+    // Special modifiers: Cmd, Ctrl, Option -> reset buffer before the
+    // backspace branch. Cmd+Delete deletes to the line start and
+    // Option+Delete a whole word, so treating them as one plain backspace
+    // desynced the buffer from what is on screen. Option+key also types
+    // accented characters, which are not part of the word either.
+    if flags.contains(.maskCommand) || flags.contains(.maskControl)
+      || flags.contains(.maskAlternate)
+    {
+      bufferManager.reset()
+      undoManager.clear()
+      return pass(event)
     }
 
     // Backspace/Delete (keycode 51): pure delete, never reverses auto-corrections.
@@ -331,26 +387,18 @@ public final class EventTapManager: @unchecked Sendable {
       return pass(event)
     }
 
-    // Special modifiers: Cmd, Ctrl -> reset buffer
-    if flags.contains(.maskCommand) || flags.contains(.maskControl) {
-      bufferManager.reset()
-      undoManager.clear()
-      return pass(event)
-    }
-
     // Boundary keys: Enter, Tab, Space, Escape, Arrows
     if KeyCode.wordBoundaries.contains(keyCode) {
       if keyCode == KeyCode.space {
         if handleWordBoundaryWithSpaceKeycode() { return nil }
         return pass(event)
       }
+      // `handleWordBoundary` resets the buffer on both its outcomes.
       _ = handleWordBoundary(typedWhitespace: nil)
-      bufferManager.reset()
       return pass(event)
     }
 
-    // Extract unicode characters from event
-    guard let typedString = extractTypedString(from: event) else {
+    guard let typedString else {
       return pass(event)
     }
 
@@ -385,7 +433,7 @@ public final class EventTapManager: @unchecked Sendable {
     if let decision = detector.evaluate(buffer: currentBuffer, currentLanguage: currentLang) {
       // The whole typedString event is swallowed below, so those characters never
       // reached the screen. Only the run's earlier chars are currently on screen.
-      let charsOnScreenToErase = max(0, decision.originalText.utf16EraseLength - typedString.utf16EraseLength)
+      let charsOnScreenToErase = max(0, decision.originalText.erasePressCount - typedString.erasePressCount)
       let untouchedPrefix = String(currentBuffer.dropLast(decision.originalText.count))
       fixEngine.executeCorrection(
         backspacesToErase: charsOnScreenToErase,
@@ -395,10 +443,7 @@ public final class EventTapManager: @unchecked Sendable {
 
       undoManager.recordCorrection(decision)
       bufferManager.replaceBuffer(with: untouchedPrefix + decision.convertedText)
-      logger.info(
-        "[Auto-Correct] '\(decision.originalText)' -> '\(decision.convertedText)' "
-          + "(\(decision.sourceLanguage.rawValue) -> \(decision.targetLanguage.rawValue), "
-          + "rule: \(decision.triggerRule))")
+      logCorrection(decision)
       onCorrection?(decision)
 
       // Swallow the triggering key event because convertedText already includes it

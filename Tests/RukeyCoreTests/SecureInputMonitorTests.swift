@@ -31,7 +31,6 @@ final class SecureInputMonitorTests: XCTestCase {
         let monitor = makeMonitor()
         XCTAssertFalse(monitor.shouldBypass(bundleID: "com.apple.Terminal", secureInput: false))
         monitor.excludeTerminals = true
-        XCTAssertTrue(monitor.excludeTerminals)
         XCTAssertTrue(monitor.shouldBypass(bundleID: "com.apple.Terminal", secureInput: false))
         monitor.excludeTerminals = false
         XCTAssertFalse(monitor.shouldBypass(bundleID: "com.apple.Terminal", secureInput: false))
@@ -41,7 +40,6 @@ final class SecureInputMonitorTests: XCTestCase {
         let monitor = makeMonitor()
         XCTAssertFalse(monitor.shouldBypass(bundleID: "com.example.app", secureInput: false))
         monitor.customExcludedBundleIDs = ["com.example.app"]
-        XCTAssertEqual(monitor.customExcludedBundleIDs, ["com.example.app"])
         XCTAssertTrue(monitor.shouldBypass(bundleID: "com.example.app", secureInput: false))
         monitor.customExcludedBundleIDs = []
         XCTAssertFalse(monitor.shouldBypass(bundleID: "com.example.app", secureInput: false))

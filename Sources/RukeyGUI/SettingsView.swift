@@ -3,15 +3,46 @@ import Combine
 import RukeyCore
 import SwiftUI
 
+/// Persists an excluded-word change before publishing it to the live filter.
+/// If clearing strikes fails after the config write, the previous word set is
+/// written back so the live and persisted exclusions do not diverge.
+@MainActor
+func persistExcludedWordChange(
+    _ words: Set<String>,
+    filter: WordFilter,
+    clearingStrikesWith clearStrikes: @MainActor () -> Bool,
+    writer: @MainActor (Set<String>) -> Bool,
+    reportError: @MainActor (String) -> Void
+) -> Bool {
+    let previous = filter.words
+    guard words != previous else { return true }
+    guard writer(words) else {
+        reportError("Не удалось сохранить список слов в exclude.json.")
+        return false
+    }
+    guard clearStrikes() else {
+        let message = "Не удалось очистить счётчики отмен; список слов оставлен без изменений."
+        if writer(previous) {
+            reportError(message)
+        } else {
+            reportError(message + " Не удалось восстановить список слов.")
+        }
+        return false
+    }
+    filter.replaceAll(with: words)
+    return true
+}
+
 /// The «Слова» tab's model: the two word lists and every edit operation on them.
 ///
 /// The SwiftUI layout is deliberately not tested; this model is, because the
-/// add/remove flow is where Review Focus items 4 and 5 live: the writer always
+/// add/remove flow is where the persistence rules live: the writer always
 /// receives the *full* new set (never a delta), so two words added in one
 /// session end up as a union on disk, and removing a word clears its strikes,
 /// so a removed learned word can be learned again from scratch. The writer is
 /// the app's one `exclude.json` path — re-read, merge, write — which is what
-/// makes a removal survive a restart.
+/// makes a removal survive a restart. A failed synchronous write leaves the
+/// live objects and displayed lists unchanged and reports the error.
 ///
 /// `strikeStore` is required, never defaulted: a default `StrikeStore()` would
 /// point every construction at the real `learned.json` instead of a per-test
@@ -35,18 +66,24 @@ public final class WordListModel: ObservableObject {
     /// The text of the «Мои слова» input field, for the same reason.
     @Published public var newTaughtText = ""
 
-    private let writer: @MainActor (Set<String>) -> Void
+    private let writer: @MainActor (Set<String>) -> Bool
+    private let onPersistenceError: (@MainActor (String) -> Void)?
+    private let onPersistenceSuccess: (@MainActor () -> Void)?
 
     public init(
         filter: WordFilter,
         dictionary: CustomDictionary,
         strikeStore: StrikeStore,
-        writer: @escaping @MainActor (Set<String>) -> Void
+        writer: @escaping @MainActor (Set<String>) -> Bool,
+        onPersistenceError: (@MainActor (String) -> Void)? = nil,
+        onPersistenceSuccess: (@MainActor () -> Void)? = nil
     ) {
         self.filter = filter
         self.dictionary = dictionary
         self.strikeStore = strikeStore
         self.writer = writer
+        self.onPersistenceError = onPersistenceError
+        self.onPersistenceSuccess = onPersistenceSuccess
         self.excludedWords = filter.words.sorted()
         self.taughtWords = dictionary.words.sorted()
     }
@@ -68,9 +105,13 @@ public final class WordListModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         var words = filter.words
         guard words.insert(trimmed).inserted else { return }
+        guard writer(words) else {
+            onPersistenceError?("Не удалось сохранить список слов в exclude.json.")
+            return
+        }
         filter.replaceAll(with: words)
         excludedWords = filter.words.sorted()
-        writer(filter.words)
+        onPersistenceSuccess?()
     }
 
     /// Removes `word` from the never-replace list. Its strike count is cleared
@@ -81,22 +122,29 @@ public final class WordListModel: ObservableObject {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
         var words = filter.words
         guard words.remove(trimmed) != nil else { return }
-        filter.replaceAll(with: words)
-        strikeStore.removeAllKeys(for: trimmed)
-        excludedWords = filter.words.sorted()
-        writer(filter.words)
+        if persistExcludedWordChange(
+            words, filter: filter,
+            clearingStrikesWith: { strikeStore.remove(key: trimmed) },
+            writer: writer, reportError: { onPersistenceError?($0) })
+        {
+            excludedWords = filter.words.sorted()
+            onPersistenceSuccess?()
+        }
     }
 
     /// Clears the whole never-replace list, resetting each word's strikes for
     /// the same reason `removeExcluded` does.
     public func clearExcluded() {
-        guard !filter.words.isEmpty else { return }
-        for word in filter.words {
-            strikeStore.removeAllKeys(for: word)
+        let previousWords = filter.words
+        guard !previousWords.isEmpty else { return }
+        if persistExcludedWordChange(
+            [], filter: filter,
+            clearingStrikesWith: { strikeStore.remove(keys: previousWords) },
+            writer: writer, reportError: { onPersistenceError?($0) })
+        {
+            excludedWords = []
+            onPersistenceSuccess?()
         }
-        filter.replaceAll(with: [])
-        excludedWords = []
-        writer(filter.words)
     }
 
     /// Adds `word` to the custom dictionary: trimmed, blanks ignored, and a
@@ -109,8 +157,12 @@ public final class WordListModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         var words = dictionary.words
         guard words.insert(trimmed).inserted else { return }
-        dictionary.replaceAll(with: words)
+        guard dictionary.replaceAll(with: words) else {
+            onPersistenceError?("Не удалось сохранить мои слова.")
+            return
+        }
         taughtWords = dictionary.words.sorted()
+        onPersistenceSuccess?()
     }
 
     /// Removes `word` from the custom dictionary.
@@ -118,29 +170,36 @@ public final class WordListModel: ObservableObject {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
         var words = dictionary.words
         guard words.remove(trimmed) != nil else { return }
-        dictionary.replaceAll(with: words)
+        guard dictionary.replaceAll(with: words) else {
+            onPersistenceError?("Не удалось сохранить мои слова.")
+            return
+        }
         taughtWords = dictionary.words.sorted()
+        onPersistenceSuccess?()
     }
 
     /// Clears the whole custom dictionary.
     public func clearTaught() {
         guard !dictionary.words.isEmpty else { return }
-        dictionary.replaceAll(with: [])
+        guard dictionary.replaceAll(with: []) else {
+            onPersistenceError?("Не удалось сохранить мои слова.")
+            return
+        }
         taughtWords = []
+        onPersistenceSuccess?()
     }
 }
 
 /// The «Приложения» tab's model: the excluded-bundle list, the terminal
 /// checkbox and the picker sheet's state.
 ///
-/// A live change goes to the `SecureInputMonitor` first — that is what makes an
-/// exclusion apply to the very next keystroke, without a relaunch — and the
-/// writer then persists the full new set through the app's one `exclude.json`
-/// path (re-read, merge, write), mirroring it into `SettingsState` exactly like
-/// the words tab's writer does. The search field's text and the sheet's
-/// presented flag live here rather than in `@State`, which is a macro whose
-/// implementation plugin ships only with Xcode; the Command-Line-Tools
-/// toolchain cannot expand it, so the sheet binds through the model.
+/// A bundle change is persisted first through the app's one `exclude.json`
+/// path (re-read, merge, write). Only a successful write reaches the live
+/// `SecureInputMonitor`, so the exclusion applies to the very next keystroke
+/// without a relaunch. The search field's text and the sheet's presented flag
+/// live here rather than in `@State`, which is a macro whose implementation
+/// plugin ships only with Xcode; the Command-Line-Tools toolchain cannot
+/// expand it, so the sheet binds through the model.
 @MainActor
 public final class AppListModel: ObservableObject {
     /// The live exclusions, sorted for display.
@@ -159,15 +218,17 @@ public final class AppListModel: ObservableObject {
 
     private let monitor: SecureInputMonitor
     private let picker: AppPicker
-    private let writer: @MainActor (Set<String>) -> Void
+    private let writer: @MainActor (Set<String>) -> Bool
     private let terminalsWriter: @MainActor (Bool) -> Void
+    private let onPersistenceError: (@MainActor (String) -> Void)?
 
     public init(
         monitor: SecureInputMonitor,
         picker: AppPicker = AppPicker(),
         excludeTerminals: Bool,
-        writer: @escaping @MainActor (Set<String>) -> Void,
-        terminalsWriter: @escaping @MainActor (Bool) -> Void
+        writer: @escaping @MainActor (Set<String>) -> Bool,
+        terminalsWriter: @escaping @MainActor (Bool) -> Void,
+        onPersistenceError: (@MainActor (String) -> Void)? = nil
     ) {
         self.monitor = monitor
         self.picker = picker
@@ -175,6 +236,7 @@ public final class AppListModel: ObservableObject {
         self.excludedBundleIDs = monitor.customExcludedBundleIDs.sorted()
         self.writer = writer
         self.terminalsWriter = terminalsWriter
+        self.onPersistenceError = onPersistenceError
     }
 
     /// The sheet's rows: `allApps` matched against `searchText`. Pure and
@@ -211,17 +273,19 @@ public final class AppListModel: ObservableObject {
     }
 
     /// Excludes `bundleID`: trimmed, blanks ignored, and an identifier already
-    /// present is left alone. On a real change the monitor is updated first,
-    /// then the writer gets the full new set — never a delta — so nothing a
-    /// second editor wrote can be dropped.
+    /// present is left alone. The writer gets the full new set — never a delta —
+    /// and the monitor changes only after that write succeeds.
     public func add(bundleID: String) {
         let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var ids = monitor.customExcludedBundleIDs
         guard ids.insert(trimmed).inserted else { return }
+        guard writer(ids) else {
+            onPersistenceError?("Не удалось сохранить список приложений в exclude.json.")
+            return
+        }
         monitor.customExcludedBundleIDs = ids
         excludedBundleIDs = ids.sorted()
-        writer(ids)
     }
 
     /// Removes `bundleID` from the exclusions; the full remaining set is
@@ -229,9 +293,12 @@ public final class AppListModel: ObservableObject {
     public func remove(bundleID: String) {
         var ids = monitor.customExcludedBundleIDs
         guard ids.remove(bundleID) != nil else { return }
+        guard writer(ids) else {
+            onPersistenceError?("Не удалось сохранить список приложений в exclude.json.")
+            return
+        }
         monitor.customExcludedBundleIDs = ids
         excludedBundleIDs = ids.sorted()
-        writer(ids)
     }
 
     /// Mirrors the terminal checkbox: the live monitor first, then the same
@@ -284,21 +351,48 @@ struct SettingsView: View {
     @ObservedObject var tabs: SettingsTabModel
 
     var body: some View {
-        TabView(selection: $tabs.selection) {
-            WordsTab(words: words)
-                .tabItem { Text("Слова") }
-                .tag(SettingsTab.words)
-            ApplicationsTab(apps: apps)
-                .tabItem { Text("Приложения") }
-                .tag(SettingsTab.applications)
-            GeneralTab(store: store)
-                .tabItem { Text("Общее") }
-                .tag(SettingsTab.general)
-            LogTab(store: store)
-                .tabItem { Text("Журнал") }
-                .tag(SettingsTab.log)
+        VStack(alignment: .leading, spacing: 0) {
+            if let error = store.lastError {
+                SettingsErrorBanner(message: error)
+            }
+            TabView(selection: $tabs.selection) {
+                WordsTab(words: words)
+                    .tabItem { Text("Слова") }
+                    .tag(SettingsTab.words)
+                ApplicationsTab(apps: apps)
+                    .tabItem { Text("Приложения") }
+                    .tag(SettingsTab.applications)
+                GeneralTab(store: store)
+                    .tabItem { Text("Общее") }
+                    .tag(SettingsTab.general)
+                LogTab(store: store)
+                    .tabItem { Text("Журнал") }
+                    .tag(SettingsTab.log)
+            }
         }
         .frame(minWidth: 520, minHeight: 440)
+    }
+}
+
+/// One shared save-error banner above every tab, so a failed word or bundle
+/// write is visible immediately without switching to «Общее».
+private struct SettingsErrorBanner: View {
+    let message: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.red.opacity(0.08))
     }
 }
 
@@ -572,13 +666,6 @@ private struct GeneralTab: View {
                     get: { store.showCorrectionFlash },
                     set: { store.showCorrectionFlash = $0 }))
             Toggle(
-                "Не трогать терминалы",
-                isOn: Binding(
-                    get: { store.excludeTerminals },
-                    set: { store.excludeTerminals = $0 }))
-                .help(
-                    "Terminal, iTerm2 и другие терминалы из встроенного списка тоже пропускаются")
-            Toggle(
                 "Автозапуск при входе",
                 isOn: Binding(
                     get: { store.launchAtLogin },
@@ -588,16 +675,11 @@ private struct GeneralTab: View {
             HStack {
                 Button("Открыть настройки Accessibility") {
                     // The same pane URL the red status row sends the user to.
-                    PermissionGate().openSystemSettings()
+                    PermissionGate.openAccessibilitySettings()
                 }
                 Spacer()
             }
 
-            // A failed LaunchAgent write rolled the toggle back; without this
-            // line the snap-back would be silent here (the menu logs it).
-            if let error = store.lastError {
-                Text(error).font(.caption).foregroundStyle(.red)
-            }
             Spacer()
         }
         .padding(16)

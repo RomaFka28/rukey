@@ -10,8 +10,9 @@ import RukeyCore
 /// snapshot — and a write goes through in one action: the live engine object
 /// (when there is one), the config file, and `SettingsState`. Every file write
 /// re-reads the config immediately before mutating and hands the whole struct
-/// to `RukeyConfig.write`: two tabs can each hold a stale base, and the writer
-/// cannot fix that.
+/// to the one writer: two tabs can each hold a stale base, and the writer
+/// cannot fix that. A queued change is kept as a mutation, not as a copy of
+/// the file, so it lands on whatever the file holds at flush time.
 ///
 /// `launchAtLogin` is the one property with an external side effect: it writes
 /// (or removes) a LaunchAgent plist. A failed write must not leave a checkbox
@@ -38,14 +39,28 @@ public final class SettingsStore: ObservableObject {
     /// path is testable; the init parameter seeds it.
     public var launchAgentFileURLOverride: URL
 
-    /// The last launch-at-login failure, cleared by the next successful change.
-    /// The menu uses it to say why the checkbox snapped back.
-    public private(set) var lastError: String?
+    /// The banner's current error. A direct word/bundle write takes precedence
+    /// over a queued-settings failure, but clearing it reveals the queued error
+    /// instead of silently discarding it.
+    public var lastError: String? { directWriteError ?? settingsError }
+
+    /// Synchronous word/bundle/custom-dictionary failures, cleared by the next
+    /// successful direct write.
+    private var directWriteError: String?
+    /// Debounced settings and launch-at-login failures, cleared only by their
+    /// own successful persistence path.
+    private var settingsError: String?
 
     private let configFileURL: URL
     private let logBuffer: LogBuffer
     private var showOnlyErrorsStorage = false
-    private var pendingConfig: RukeyConfig?
+    /// The pending changes, as mutations rather than a whole config copy.
+    ///
+    /// A whole copy would be read once and then written back, dropping
+    /// anything another editor (the learning controller, the menu's `Убрать`)
+    /// wrote to the file in between. Keeping the mutations lets the flush
+    /// apply them to a *fresh* copy of the file.
+    private var pendingMutations: [(inout RukeyConfig) -> Void] = []
     private var pendingWriteTask: Task<Void, Never>?
     private let writeDebounceNanoseconds: UInt64 = 150_000_000
 
@@ -149,7 +164,7 @@ public final class SettingsStore: ObservableObject {
             guard newValue != previous else { return }
             guard toggleAgent(newValue, previous: previous) else { return }
             state.launchAtLogin = newValue
-            lastError = nil
+            settingsError = nil
             objectWillChange.send()
         }
     }
@@ -240,11 +255,27 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
+    /// Surfaces a synchronous word-list or bundle-list save failure through the
+    /// same visible error and log path used by the debounced scalar settings.
+    public func reportPersistenceError(_ message: String) {
+        directWriteError = message
+        logBuffer.log(message, level: .error)
+        objectWillChange.send()
+    }
+
+    /// A successful direct write resolves only its own earlier failure. A
+    /// queued-settings error, if any, remains visible through `lastError`.
+    func clearDirectWriteError() {
+        guard directWriteError != nil else { return }
+        directWriteError = nil
+        objectWillChange.send()
+    }
+
     /// Rolls the checkbox back to its previous value, keeps the reason, and
     /// says it in the log.
     private func fail(_ previous: Bool, _ message: String) {
         state.launchAtLogin = previous
-        lastError = message
+        settingsError = message
         logBuffer.log(message, level: .warn)
         objectWillChange.send()
     }
@@ -306,20 +337,37 @@ public final class SettingsStore: ObservableObject {
 
     // MARK: - Config plumbing
 
-    /// Re-read, merge, write: the file may have been edited since the store's
-    /// last action, so the change lands on a *fresh* copy and the whole struct
-    /// goes to the one writer. The live `state` is updated by the caller in the
-    /// same action.
-    /// - Returns: whether the file write succeeded; `RukeyConfig.write` has
-    ///   already logged a `.warn` when it did not.
+    /// Re-reads and writes the full excluded-word set synchronously. The caller
+    /// reports a failure; success clears any earlier direct-write banner.
+    func persistExcludedWords(_ words: Set<String>) -> Bool {
+        persistDirectly { $0.excludedWords = words.sorted() }
+    }
+
+    /// The applications tab's synchronous writer, with the same error-banner
+    /// contract as the excluded-word writer.
+    func persistExcludedBundleIDs(_ ids: Set<String>) -> Bool {
+        persistDirectly { $0.excludedBundleIDs = ids }
+    }
+
+    private func persistDirectly(_ mutate: (inout RukeyConfig) -> Void) -> Bool {
+        guard RukeyConfig.update(
+            atFileURL: configFileURL, logBuffer: logBuffer, apply: mutate)
+        else { return false }
+        clearDirectWriteError()
+        return true
+    }
+
+    /// Queues one field change for the coalesced write.
+    ///
+    /// The change is kept as a mutation and applied to a fresh copy of the
+    /// file at flush time, so a write another editor made in the meantime is
+    /// still there: two tabs can each hold a stale base, and the writer cannot
+    /// fix that.
+    /// - Returns: whether the change was queued (always true — the write
+    ///   result is reported by `flushPendingWrites`).
     @discardableResult
-    private func persist(_ mutate: (inout RukeyConfig) -> Void) -> Bool {
-        if pendingConfig == nil {
-            pendingConfig = RukeyConfig.load(
-                excludeTerminalsFlag: false, extraBundleIDs: [],
-                verbose: false, configFileURL: configFileURL, logBuffer: logBuffer)
-        }
-        mutate(&pendingConfig!)
+    private func persist(_ mutate: @escaping (inout RukeyConfig) -> Void) -> Bool {
+        pendingMutations.append(mutate)
         schedulePendingWrite()
         return true
     }
@@ -333,17 +381,35 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
-    /// Flushes a coalesced settings burst. Callers that need a durable result
-    /// (for example the LaunchAgent rollback path) use the immediate variant.
+    /// Flushes a coalesced settings burst: re-read the file, apply every
+    /// queued change to that fresh copy, write it back.
+    /// Callers that need a durable result (for example the LaunchAgent
+    /// rollback path) use the immediate variant.
     @discardableResult
     public func flushPendingWrites() -> Bool {
         pendingWriteTask?.cancel()
         pendingWriteTask = nil
-        guard let config = pendingConfig else { return true }
-        guard RukeyConfig.write(config, to: configFileURL, logBuffer: logBuffer) else {
+        guard !pendingMutations.isEmpty else { return true }
+        let mutations = pendingMutations
+        guard RukeyConfig.update(
+            atFileURL: configFileURL, logBuffer: logBuffer,
+            apply: { config in
+                for mutate in mutations { mutate(&config) }
+            })
+        else {
+            // Keep the queue: a failed write must not silently drop the
+            // user's change, and the next flush (or termination) retries it.
+            // Surface the failure too: without this the checkbox shows a value
+            // the file never got and the next launch silently reverts it.
+            let message = "Не удалось сохранить настройки в \(configFileURL.lastPathComponent)."
+            settingsError = message
+            logBuffer.log(message, level: .error)
+            objectWillChange.send()
             return false
         }
-        pendingConfig = nil
+        pendingMutations = []
+        settingsError = nil
+        objectWillChange.send()
         return true
     }
 

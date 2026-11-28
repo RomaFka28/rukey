@@ -95,10 +95,11 @@ public struct RukeyConfig: Sendable {
   }
 
   /// Writes the whole config atomically to `url`, creating the `~/.config/rukey`
-  /// directory when it does not exist. The one writer for this schema: callers
-  /// mutate their own copy and hand it over whole, so no two writers can drop
-  /// each other's fields. Keys outside the schema are not preserved — the file
-  /// belongs to the app — and `verbose` is CLI-only and stays out of it.
+  /// directory when it does not exist. Every field goes out in one atomic write,
+  /// so a partial schema never reaches disk. Keys outside the schema are not
+  /// preserved — the file belongs to the app — and `verbose` is CLI-only and
+  /// stays out of it. There is no file lock; read-modify-write callers must be
+  /// serialized on one thread (today all of them run on the main thread).
   /// - Returns: `false`, and one `.warn` line, when the write fails.
   @discardableResult
   public static func write(
@@ -134,8 +135,10 @@ public struct RukeyConfig: Sendable {
 
   /// Re-reads the config file fresh, applies `mutate` to the fresh copy, and writes
   /// the whole struct back with the one writer. Every settings editor (GUI tabs,
-  /// the learning controller) goes through this single read-modify-write so no
-  /// editor can drop another's just-written fields.
+  /// the learning controller) goes through this single read-modify-write. There is
+  /// no lock around the load/modify/write, so this relies on all writers being
+  /// serialized on the main thread, as they are today; a concurrent writer can
+  /// still drop fields.
   /// - Parameters:
   ///   - excludeTerminalsFlag: CLI launch-time flag passthrough, forwarded to
   ///     `load` so the CLI keeps its flag semantics on re-read.
@@ -153,6 +156,18 @@ public struct RukeyConfig: Sendable {
     logBuffer: LogBuffer = LogBuffer.shared,
     apply mutate: (inout RukeyConfig) -> Void
   ) -> Bool {
+    // Never overwrite a file we could not parse: `load` would fall back to
+    // defaults and this write would erase every setting still sitting in that
+    // damaged file. A missing file is fine — that is a fresh install.
+    if FileManager.default.fileExists(atPath: url.path),
+      readFile(at: url, logBuffer: logBuffer) == nil
+    {
+      logBuffer.log(
+        "Не перезаписываю \(url.path): существующий файл не читается. "
+          + "Исправьте или удалите его вручную.",
+        level: .error)
+      return false
+    }
     var current = RukeyConfig.load(
       excludeTerminalsFlag: excludeTerminalsFlag, extraBundleIDs: extraBundleIDs,
       verbose: false, configFileURL: url, logBuffer: logBuffer)

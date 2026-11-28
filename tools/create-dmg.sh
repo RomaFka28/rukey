@@ -4,7 +4,7 @@
 #
 set -euo pipefail
 
-APP_VERSION="${APP_VERSION:-1.0}"
+APP_VERSION="${APP_VERSION:-1.0.0}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$ROOT_DIR/dist/Rukey.app"
 OUTPUT="$ROOT_DIR/dist/Rukey-${APP_VERSION}.dmg"

@@ -25,6 +25,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The GUI's single live copy of the settings.
     private let state: SettingsState
     private let gate = PermissionGate()
+    /// Retained from launch until the process exits, including while waiting
+    /// for Accessibility. The kernel releases it on termination or a crash.
+    private var instanceLock: SingleInstanceLock?
 
     /// Built lazily, at most once: on the first `.granted` transition.
     private var engine: RukeyEngine?
@@ -70,7 +73,38 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
+    static func launchFailureMessage(_ error: Error) -> String {
+        "Не удалось запустить Rukey: \(error.localizedDescription)"
+    }
+
+    /// The GUI learning controller's one config writer: report a failed save to
+    /// the settings banner and return `false` so `.learned` is never published.
+    static func persistLearnedWords(_ words: Set<String>, store: SettingsStore) -> Bool {
+        guard store.persistExcludedWords(words) else {
+            store.reportPersistenceError(
+                "Не удалось сохранить слово при автообучении в exclude.json.")
+            return false
+        }
+        return true
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        do {
+            instanceLock = try SingleInstanceLock.acquire()
+        } catch {
+            let message = Self.launchFailureMessage(error)
+            LogBuffer.shared.log(message, level: .error)
+            FileHandle.standardError.write(Data("Error: \(message)\n".utf8))
+            let alert = NSAlert()
+            alert.messageText = message
+            alert.alertStyle = .critical
+            alert.addButton(withTitle: "OK")
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            alert.runModal()
+            NSApplication.shared.terminate(nil)
+            return
+        }
+
         // The Журнал… row now opens the settings window on the log tab via
         // `openLog()`; it used to be disabled while `onOpenLog` was nil.
         let statusItem = StatusItemController(
@@ -109,8 +143,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        settingsStore?.flushPendingWrites()
-        engine?.tapManager.stop()
+        Self.terminationReply(
+            flushPendingWrites: { self.settingsStore?.flushPendingWrites() ?? true },
+            stopTap: { self.engine?.tapManager.stop() })
+    }
+
+    static func terminationReply(
+        flushPendingWrites: () -> Bool,
+        stopTap: () -> Void
+    ) -> NSApplication.TerminateReply {
+        guard flushPendingWrites() else { return .terminateCancel }
+        stopTap()
         return .terminateNow
     }
 
@@ -141,14 +184,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshStatusModel()
     }
 
-    /// Builds the engine, then the controller, then the hub, and starts the
-    /// tap exactly once, after the hub exists. Every failure is reported and
-    /// the app keeps running; there is no `exit(1)` anywhere in this target.
+    /// Builds the engine, then the controller, then the hub. Starting the tap
+    /// is the caller's job (`permissionStateChanged`), after the hub exists:
+    /// two start attempts here would log the same failure twice. Every failure
+    /// is reported and the app keeps running; there is no `exit(1)` anywhere
+    /// in this target.
     private func buildEngineIfNeeded() {
         guard engine == nil else { return }
         let state = self.state
         do {
             let engine = try RukeyEngine(config: initialConfig, verbose: false)
+            let settingsStore = SettingsStore(
+                engine: engine, state: state, configFileURL: RukeyConfig.configFileURL)
             let learningController = UndoLearningController(
                 strikeStore: engine.strikeStore,
                 wordFilter: engine.wordFilter,
@@ -157,8 +204,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 thresholdProvider: { MainActor.assumeIsolated { state.autoLearnThreshold } },
                 notifyProvider: { MainActor.assumeIsolated { state.notifyOnEveryUndo } },
                 configWriter: { words in
-                    // Re-read before mutating — the writer may not be the only editor.
-                    RukeyConfig.update { $0.excludedWords = words.sorted() }
+                    MainActor.assumeIsolated {
+                        Self.persistLearnedWords(words, store: settingsStore)
+                    }
                 })
             // The hub's initialiser owns all five hooks; assigning any of them
             // by hand would break the one-owner-per-process rule.
@@ -183,18 +231,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { await service.requestAuthorization() }
             }
             observe(hub)
-            self.settingsStore = SettingsStore(
-                engine: engine, state: state, configFileURL: RukeyConfig.configFileURL)
-
-            let started = engine.tapManager.start()
-            tapRunning = started
-            if !started {
-                // The status item now shows "Не запущено"; this log line stays
-                // as the record of why.
-                LogBuffer.shared.log(
-                    "Не удалось запустить перехват клавиатуры. Проверьте права Accessibility.",
-                    level: .error)
-            }
+            self.settingsStore = settingsStore
         } catch RukeyEngineError.emptyDictionary(let resource) {
             // The status row reports "Не запущено" (no engine, no running tap);
             // the log keeps the reason.
@@ -297,20 +334,37 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The banner's `Убрать`: remove the word from the filter, clear its
     /// strikes so it can be learned again, and persist the remaining list.
     private func removeLearnedWord(_ word: String) {
-        learnedWordBanner = nil
-        if let engine {
-            engine.wordFilter.replaceAll(with: engine.wordFilter.words.subtracting([word]))
-            // Without this the exact-match learning condition can never fire
-            // for the word again — the same reason Task 4's removal clears
-            // strikes.
-            engine.strikeStore.removeAllKeys(for: word)
-            // Persist through the single writer so the learning controller,
-            // the menu and the settings window never drop each other's writes.
-            RukeyConfig.update {
-                $0.excludedWords = engine.wordFilter.words.sorted()
-            }
+        guard let engine, let store = settingsStore else {
+            learnedWordBanner = nil
+            refreshStatusModel()
+            return
         }
+        let removed = Self.removeLearnedWord(
+            word, filter: engine.wordFilter, strikeStore: engine.strikeStore,
+            writer: { words in
+                // Persist through the single writer so the learning controller,
+                // the menu and the settings window never drop each other's writes.
+                store.persistExcludedWords(words)
+            },
+            reportError: { message in
+                store.reportPersistenceError(message)
+            })
+        if removed { learnedWordBanner = nil }
         refreshStatusModel()
+    }
+
+    static func removeLearnedWord(
+        _ word: String,
+        filter: WordFilter,
+        strikeStore: StrikeStore,
+        writer: @MainActor (Set<String>) -> Bool,
+        reportError: @MainActor (String) -> Void
+    ) -> Bool {
+        let words = filter.words.subtracting([word])
+        return persistExcludedWordChange(
+            words, filter: filter,
+            clearingStrikesWith: { strikeStore.remove(key: word) },
+            writer: writer, reportError: reportError)
     }
 
     /// The menu checkbox, wired to the same store the general tab uses — one
@@ -337,8 +391,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshStatusModel()
     }
 
-    /// The pre-grant menu row's action (Review Focus 1 / Task 8 row 3): opens
-    /// the exact Accessibility pane the red status row names. The gate is held
+    /// The pre-grant menu row's action: opens the exact Accessibility pane the
+    /// red status row names. The gate is held
     /// here and survives without a grant; a refused open is surfaced as a
     /// warning, so the row cannot look like it worked.
     private func openAccessibilitySettings() {

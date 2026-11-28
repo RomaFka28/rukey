@@ -22,23 +22,7 @@ public final class Trie: @unchecked Sendable {
 
     /// Inserts a word into the Trie (converts to lowercase).
     public func insert(_ word: String) {
-        guard !word.isEmpty else { return }
-        lock.withLock {
-            var current = root
-            for scalar in word.lowercased().unicodeScalars {
-                if let next = current.children[scalar] {
-                    current = next
-                } else {
-                    let next = Node()
-                    current.children[scalar] = next
-                    current = next
-                }
-            }
-            if !current.isEndOfWord {
-                current.isEndOfWord = true
-                wordCount += 1
-            }
-        }
+        insert(contentsOf: [word])
     }
 
     /// Bulk insert without re-locking per word.

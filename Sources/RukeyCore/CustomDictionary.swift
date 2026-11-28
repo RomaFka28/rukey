@@ -76,18 +76,21 @@ public final class CustomDictionary: @unchecked Sendable {
     }
 
     /// Replaces the whole taught set and persists it. Readers never see a
-    /// partially built trie.
-    public func replaceAll(with words: Set<String>) {
+    /// partially built trie. Returns `false` without changing memory when the
+    /// existing file cannot be read or the replacement cannot be written.
+    @discardableResult
+    public func replaceAll(with words: Set<String>) -> Bool {
         let normalised = Self.normalise(words)
         let replacement = Trie()
         replacement.insert(contentsOf: normalised)
         // Sorted, so a save that changes nothing writes nothing different back and
         // the file does not churn under version control or a file watcher.
         let payload = FileShape(words: normalised.sorted())
-        lock.withLock {
+        return lock.withLock {
+            guard persist(payload) else { return false }
             normalisedWords = normalised
             current = replacement
-            persist(payload)
+            return true
         }
     }
 
@@ -106,15 +109,24 @@ public final class CustomDictionary: @unchecked Sendable {
     /// cannot interleave. A failed write is reported rather than swallowed: words
     /// that silently do not survive a restart are worse than words the user knows
     /// are missing.
-    private func persist(_ payload: FileShape) {
+    private func persist(_ payload: FileShape) -> Bool {
+        guard JSONPersistence.isReadable(FileShape.self, from: fileURL) else {
+            logBuffer.log(
+                "Не перезаписываю \(fileURL.path): существующий файл не читается. "
+                    + "Новые слова сохранены не будут.",
+                level: .error)
+            return false
+        }
         do {
             try JSONPersistence.write(payload, to: fileURL)
+            return true
         } catch {
             logBuffer.log(
                 "Could not save taught words to \(fileURL.path): "
                     + "\(error.localizedDescription)",
                 level: .warn
             )
+            return false
         }
     }
 

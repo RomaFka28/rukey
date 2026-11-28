@@ -46,10 +46,59 @@ final class StrikeStoreTests: XCTestCase {
         XCTAssertTrue(buffer.lines().contains { $0.level == .warn })
     }
 
+    /// A corrupt `learned.json` is reported at load; the first new undo must
+    /// not silently replace it with a one-key file.
+    func testCorruptFileIsNotOverwritten() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("learned-\(UUID().uuidString).json")
+        try "{ broken".write(to: url, atomically: true, encoding: .utf8)
+        let store = StrikeStore(fileURL: url, logBuffer: LogBuffer())
+        XCTAssertNil(store.registerUndo(key: "ghb"))
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "{ broken")
+    }
+
+    func testFailedRegisterUndoLeavesCountUnchangedWhenFileIsCorrupt() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("learned-\(UUID().uuidString).json")
+        try "{ broken".write(to: url, atomically: true, encoding: .utf8)
+        let store = StrikeStore(fileURL: url, logBuffer: LogBuffer())
+        XCTAssertNil(store.registerUndo(key: "ghb"))
+        XCTAssertEqual(store.strikes(for: "ghb"), 0)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "{ broken")
+    }
+
+    func testFailedRegisterUndoLeavesCountUnchangedWhenPathIsBlocked() {
+        let blocker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blocker-\(UUID().uuidString)")
+        XCTAssertTrue(FileManager.default.createFile(atPath: blocker.path, contents: Data()))
+        let store = StrikeStore(fileURL: blocker.appendingPathComponent("learned.json"))
+        XCTAssertNil(store.registerUndo(key: "ghb"))
+        XCTAssertEqual(store.strikes(for: "ghb"), 0)
+    }
+
+    func testFailedRemoveLeavesCountUnchanged() throws {
+        let (store, url) = makeStore()
+        store.registerUndo(key: "ghb")
+        store.registerUndo(key: "ghb")
+        try "{ broken".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertFalse(store.remove(key: "ghb"))
+        XCTAssertEqual(store.strikes(for: "ghb"), 2)
+    }
+
+    func testFailedRemoveAllLeavesCountsUnchanged() throws {
+        let (store, url) = makeStore()
+        store.registerUndo(key: "ghb")
+        store.registerUndo(key: "ntcn")
+        try "{ broken".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertFalse(store.removeAll())
+        XCTAssertEqual(store.strikes(for: "ghb"), 1)
+        XCTAssertEqual(store.strikes(for: "ntcn"), 1)
+    }
+
     func testRemoveAllClearsEveryKey() {
         let (store, url) = makeStore()
         store.registerUndo(key: "ghb")
-        store.removeAll()
+        XCTAssertTrue(store.removeAll())
         XCTAssertEqual(store.strikes(for: "ghb"), 0)
         // Clearing has to reach the file here too: a restart must not resurrect
         // what the user removed, or the word can never be learned again.
@@ -57,18 +106,53 @@ final class StrikeStoreTests: XCTestCase {
         XCTAssertEqual(reopened.strikes(for: "ghb"), 0)
     }
 
-    func testRemoveAllKeysForPrefixClearsOnlyThatBranchAndPersists() {
+    func testRemoveClearsOnlyThatKeyAndPersists() {
         let (store, url) = makeStore()
         store.registerUndo(key: "ghbdtn")
         store.registerUndo(key: "ntcn")
-        store.removeAllKeys(for: "ghb")
-        XCTAssertEqual(store.strikes(for: "ghbdtn"), 0)
+        store.registerUndo(key: "ghb")
+        XCTAssertTrue(store.remove(key: "ghb"))
+        // Exact, not prefix: removing "ghb" must leave the longer words alone.
+        XCTAssertEqual(store.strikes(for: "ghb"), 0)
+        XCTAssertEqual(store.strikes(for: "ghbdtn"), 1)
         XCTAssertEqual(store.strikes(for: "ntcn"), 1)
         // Clearing has to reach the file: a restart must not resurrect what the
         // user removed, or the word can never be learned again.
         let reopened = StrikeStore(fileURL: url)
-        XCTAssertEqual(reopened.strikes(for: "ghbdtn"), 0)
+        XCTAssertEqual(reopened.strikes(for: "ghb"), 0)
+        XCTAssertEqual(reopened.strikes(for: "ghbdtn"), 1)
         XCTAssertEqual(reopened.strikes(for: "ntcn"), 1)
+    }
+
+    func testRemoveKeysClearsOnlyTheGivenKeysAndPersists() {
+        let (store, url) = makeStore()
+        store.registerUndo(key: "hello")
+        store.registerUndo(key: "ghb")
+        store.registerUndo(key: "ghb")
+        store.registerUndo(key: "ghbdtn")
+
+        XCTAssertTrue(store.remove(keys: ["hello", "ghb"]))
+
+        XCTAssertEqual(store.strikes(for: "hello"), 0)
+        XCTAssertEqual(store.strikes(for: "ghb"), 0)
+        XCTAssertEqual(store.strikes(for: "ghbdtn"), 1)
+        let reopened = StrikeStore(fileURL: url)
+        XCTAssertEqual(reopened.strikes(for: "hello"), 0)
+        XCTAssertEqual(reopened.strikes(for: "ghb"), 0)
+        XCTAssertEqual(reopened.strikes(for: "ghbdtn"), 1)
+    }
+
+    func testFailedRemoveKeysLeavesAllCountsUnchanged() throws {
+        let (store, url) = makeStore()
+        store.registerUndo(key: "hello")
+        store.registerUndo(key: "ghb")
+        store.registerUndo(key: "ghb")
+        try "{ broken".write(to: url, atomically: true, encoding: .utf8)
+
+        XCTAssertFalse(store.remove(keys: ["hello"]))
+
+        XCTAssertEqual(store.strikes(for: "hello"), 1)
+        XCTAssertEqual(store.strikes(for: "ghb"), 2)
     }
 }
 
@@ -100,7 +184,7 @@ final class UndoLearningTests: XCTestCase {
                 wordFilter: filter,
                 thresholdProvider: { 3 },
                 notifyProvider: { true },
-                configWriter: { recorder.record($0) }
+                configWriter: { recorder.record($0); return true }
             ),
             filter: filter,
             recorder: recorder
@@ -146,13 +230,33 @@ final class UndoLearningTests: XCTestCase {
             wordFilter: filter,
             thresholdProvider: { 3 },
             notifyProvider: { true },
-            configWriter: { recorder.record($0) }
+            configWriter: { recorder.record($0); return true }
         )
         for _ in 0..<5 {
             controller.handleUndo((original: "ghb", converted: "при"))
         }
         XCTAssertEqual(recorder.writes.count, 1)
         XCTAssertEqual(recorder.writes.first, ["ghb"])
+    }
+
+    /// Lowering the threshold below an already accumulated count must still
+    /// learn the word: `count == threshold` left it above the line forever.
+    func testLoweredThresholdStillLearnsAnAlreadyCountedWord() {
+        let store = StrikeStore(fileURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("learned-\(UUID().uuidString).json"))
+        for _ in 0..<4 { store.registerUndo(key: "ghb") }
+        let filter = WordFilter()
+        let recorder = Recorder()
+        let controller = UndoLearningController(
+            strikeStore: store,
+            wordFilter: filter,
+            thresholdProvider: { 3 },
+            notifyProvider: { true },
+            configWriter: { recorder.record($0); return true }
+        )
+        controller.handleUndo((original: "ghb", converted: "при"))
+        XCTAssertTrue(filter.isExcluded("ghb"))
+        XCTAssertEqual(recorder.writes.count, 1)
     }
 
     func testThresholdZeroNeverLearns() {
@@ -164,7 +268,7 @@ final class UndoLearningTests: XCTestCase {
             wordFilter: filter,
             thresholdProvider: { 0 },
             notifyProvider: { false },
-            configWriter: { _ in }
+            configWriter: { _ in true }
         )
         for _ in 0..<10 {
             controller.handleUndo((original: "ghb", converted: "при"))
@@ -181,7 +285,7 @@ final class UndoLearningTests: XCTestCase {
             wordFilter: WordFilter(),
             thresholdProvider: { 3 },
             notifyProvider: { true },
-            configWriter: { _ in },
+            configWriter: { _ in true },
             logBuffer: buffer
         )
         controller.handleUndo((original: "ghb", converted: "при"))
@@ -199,7 +303,7 @@ final class UndoLearningTests: XCTestCase {
             wordFilter: WordFilter(),
             thresholdProvider: { 1 },
             notifyProvider: { false },
-            configWriter: { _ in },
+            configWriter: { _ in true },
             logBuffer: buffer
         )
         controller.handleUndo((original: "ghb", converted: "при"))
@@ -217,7 +321,7 @@ final class UndoLearningTests: XCTestCase {
             wordFilter: WordFilter(),
             thresholdProvider: { 3 },
             notifyProvider: { false },
-            configWriter: { _ in },
+            configWriter: { _ in true },
             logBuffer: buffer
         )
         controller.handleUndo((original: "ghb", converted: "при"))
@@ -241,7 +345,7 @@ final class UndoLearningTests: XCTestCase {
             wordFilter: filter,
             thresholdProvider: { 3 },
             notifyProvider: { true },
-            configWriter: { _ in }
+            configWriter: { _ in true }
         )
         controller.onNotice = { recorder.record($0) }
         for _ in 0..<3 {
@@ -255,6 +359,26 @@ final class UndoLearningTests: XCTestCase {
         XCTAssertTrue(filter.isExcluded("ghb"))
     }
 
+    func testFailedConfigWriteLeavesFilterUnchangedAndPublishesNoLearnedNotice() {
+        let store = StrikeStore(fileURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("learned-\(UUID().uuidString).json"))
+        let filter = WordFilter(words: ["existing"])
+        let notices = NoticeRecorder()
+        let controller = UndoLearningController(
+            strikeStore: store,
+            wordFilter: filter,
+            thresholdProvider: { 1 },
+            notifyProvider: { false },
+            configWriter: { _ in false }
+        )
+        controller.onNotice = { notices.record($0) }
+        controller.handleUndo((original: "ghb", converted: "при"))
+        XCTAssertEqual(store.strikes(for: "ghb"), 1)
+        XCTAssertEqual(filter.words, ["existing"])
+        XCTAssertFalse(filter.isExcluded("ghb"))
+        XCTAssertTrue(notices.notices.isEmpty)
+    }
+
     func testLearnedNoticeSurvivesNotificationsBeingOff() {
         let store = StrikeStore(fileURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("learned-\(UUID().uuidString).json"))
@@ -264,7 +388,7 @@ final class UndoLearningTests: XCTestCase {
             wordFilter: WordFilter(),
             thresholdProvider: { 2 },
             notifyProvider: { false },
-            configWriter: { _ in }
+            configWriter: { _ in true }
         )
         controller.onNotice = { recorder.record($0) }
         controller.handleUndo((original: "ghb", converted: "при"))

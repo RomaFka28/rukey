@@ -4,20 +4,17 @@ struct LastCorrectionState: Sendable {
     public let originalText: String
     public let convertedText: String
     public let originalLanguage: Language
-    public let targetLanguage: Language
     public let appendedTail: String
 
     public init(
         originalText: String,
         convertedText: String,
         originalLanguage: Language,
-        targetLanguage: Language,
         appendedTail: String = ""
     ) {
         self.originalText = originalText
         self.convertedText = convertedText
         self.originalLanguage = originalLanguage
-        self.targetLanguage = targetLanguage
         self.appendedTail = appendedTail
     }
 }
@@ -38,20 +35,19 @@ public final class RukeyUndoManager: @unchecked Sendable {
                 originalText: decision.originalText,
                 convertedText: decision.convertedText,
                 originalLanguage: decision.sourceLanguage,
-                targetLanguage: decision.targetLanguage,
                 appendedTail: appendedTail
             )
         }
     }
 
     /// Grows the tail of characters typed after the latest correction.
-    /// Beyond `maxTailLength` UTF-16 units the undo is dropped rather than
+    /// Beyond `maxTailLength` graphemes the undo is dropped rather than
     /// letting an unbounded erase reach into text the user has moved past.
     public func appendToTail(_ text: String) {
         lock.withLock {
             guard let state = lastState else { return }
             let appendedTail = state.appendedTail + text
-            if state.convertedText.utf16EraseLength + appendedTail.utf16EraseLength > Self.maxTailLength {
+            if (state.convertedText + appendedTail).erasePressCount > Self.maxTailLength {
                 lastState = nil
                 return
             }
@@ -59,7 +55,6 @@ public final class RukeyUndoManager: @unchecked Sendable {
                 originalText: state.originalText,
                 convertedText: state.convertedText,
                 originalLanguage: state.originalLanguage,
-                targetLanguage: state.targetLanguage,
                 appendedTail: appendedTail
             )
         }
@@ -72,7 +67,7 @@ public final class RukeyUndoManager: @unchecked Sendable {
         }
     }
 
-    /// The most recently undone pair, needed by the learning logic in Task 7.
+    /// The most recently undone pair, needed by the learning logic.
     /// `onOptionUndo` carries only the language and the restored text, so the
     /// converted side has to come from here.
     public var lastUndone: (original: String, converted: String)? {
@@ -99,13 +94,19 @@ public final class RukeyUndoManager: @unchecked Sendable {
             guard let state = lastState else { return nil }
             lastUndoneState = (original: state.originalText, converted: state.convertedText)
             lastState = nil
-            // NOTE: erase length is UTF-16 units (`utf16EraseLength`), matching
-            // FixEngine.sendBackspace / insertUnicodeString. `.count` (graphemes)
-            // undercounts emoji/ZWJ sequences — never use it for erase logic.
-            let backspacesNeeded = state.convertedText.utf16EraseLength + state.appendedTail.utf16EraseLength
+            // One Backspace press erases one grapheme cluster, so the erase
+            // count is `count`, not the UTF-16 length: a family emoji is one
+            // press but eight code units.
+            let backspacesNeeded = (state.convertedText + state.appendedTail).erasePressCount
             return UndoCalculation(
                 backspacesNeeded: backspacesNeeded,
-                textToRestore: state.originalText,
+                // The tail is still on screen — it was typed after the
+                // correction — and the erase above removes it, so it has to be
+                // restored here too. Restoring the original word alone deleted
+                // the characters the user typed after it: the space that
+                // triggered a word-boundary correction, and anything typed
+                // before the next boundary.
+                textToRestore: state.originalText + state.appendedTail,
                 originalLanguage: state.originalLanguage
             )
         }

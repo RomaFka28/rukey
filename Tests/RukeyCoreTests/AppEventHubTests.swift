@@ -9,20 +9,22 @@ final class AppEventHubTests: XCTestCase {
 
     private func makeRig(
         threshold: Int = 3,
-        notify: Bool = true
+        notify: Bool = true,
+        strikeStoreFileURL: URL? = nil,
+        configWriteSucceeds: Bool = true
     ) throws -> (engine: RukeyEngine, controller: UndoLearningController, hub: AppEventHub) {
         let engine = try RukeyEngine(
             config: RukeyConfig(),
             verbose: false,
             customDictionaryFileURL: makeTempURL("custom"),
-            strikeStoreFileURL: makeTempURL("learned")
+            strikeStoreFileURL: strikeStoreFileURL ?? makeTempURL("learned")
         )
         let controller = UndoLearningController(
             strikeStore: engine.strikeStore,
             wordFilter: engine.wordFilter,
             thresholdProvider: { threshold },
             notifyProvider: { notify },
-            configWriter: { _ in }
+            configWriter: { _ in configWriteSucceeds }
         )
         let hub = AppEventHub(tapManager: engine.tapManager, learningController: controller)
         return (engine, controller, hub)
@@ -77,6 +79,29 @@ final class AppEventHubTests: XCTestCase {
         engine.tapManager.onOptionUndo?(.english, "ghb")
         XCTAssertEqual(hub.lastLearned, LearnedNotice(prefix: "ghb", converted: "при"))
         XCTAssertTrue(engine.wordFilter.isExcluded("ghb"))
+    }
+
+    func testFailedConfigWriteDoesNotPublishLearned() throws {
+        let (engine, _, hub) = try makeRig(threshold: 1, configWriteSucceeds: false)
+        undoCandidate(engine)
+        engine.tapManager.onOptionUndo?(.english, "ghb")
+        XCTAssertEqual(engine.strikeStore.strikes(for: "ghb"), 1)
+        XCTAssertFalse(engine.wordFilter.isExcluded("ghb"))
+        XCTAssertNil(hub.lastUndo)
+        XCTAssertNil(hub.lastLearned)
+    }
+
+    func testFailedStrikePersistenceDoesNotPublishUndo() throws {
+        let blocker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blocker-\(UUID().uuidString)")
+        try Data().write(to: blocker)
+        let (engine, _, hub) = try makeRig(
+            threshold: 3, strikeStoreFileURL: blocker.appendingPathComponent("learned.json"))
+        undoCandidate(engine)
+        engine.tapManager.onOptionUndo?(.english, "ghb")
+        XCTAssertEqual(engine.strikeStore.strikes(for: "ghb"), 0)
+        XCTAssertNil(hub.lastUndo)
+        XCTAssertNil(hub.lastLearned)
     }
 
     func testUndoNoticeIsSuppressedWhenNotificationsAreOff() throws {

@@ -23,6 +23,7 @@ jobs:
         run: swift test
 
       - name: Run benchmark and scenario checks
+        # Adds latency/memory benchmarks and keystroke-scenario replays on the real 50k dictionaries, which swift test does not cover.
         run: swift run rukey-measure
 
       - name: Smoke-test GUI executable

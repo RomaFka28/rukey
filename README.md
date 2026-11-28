@@ -36,6 +36,8 @@ Examples:
 3. Launch app and grant permission in<br>
    **System Settings → Privacy & Security → Accessibility**.
 
+> The release is self-signed and not notarized: on first launch, right-click **Rukey.app** → **Open** (or run `xattr -dr com.apple.quarantine /Applications/Rukey.app`).
+
 After launch, the app runs from the menu bar (no Dock icon).
 
 ---
@@ -88,8 +90,11 @@ swift test
 swift run rukey-measure
 ```
 
-Package app:
+> `swift test` needs full Xcode (XCTest is not in the Command Line Tools). If you only have CLT, run `sudo xcode-select -s /Applications/Xcode.app` first, or prefix the command with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
+
+Package app (a local self-signed identity is required on a clean machine):
 ```bash
+bash tools/make-signing-cert.sh
 bash tools/package-app.sh
 APP_VERSION=1.0.0 bash tools/create-dmg.sh
 ```
@@ -109,6 +114,9 @@ APP_VERSION=1.0.0 bash tools/create-dmg.sh
 - `Sources/RukeyCore/` — detection, conversion, undo, input-source handling
 - `Sources/RukeyGUI/` — menu bar UI, settings, update integration
 - `Sources/RukeyApp/` — CLI daemon entrypoint
+- `Sources/RukeyMeasure/` — benchmarks and keystroke-scenario verification
+- `tools/` — packaging and signing scripts
+- `docs/` — project documentation
 - `Tests/` — unit/integration tests
 
 ---

@@ -26,25 +26,6 @@ public final class InputSourceManager: @unchecked Sendable {
         return Unmanaged<CFArray>.fromOpaque(ptr).takeUnretainedValue() as? [String] ?? []
     }
 
-    /// Debug check that both layouts were found after a refresh.
-    /// Returns true when both `.english` and `.russian` are cached; prints a
-    /// warning (no crash) otherwise so missing layouts are visible in logs.
-    /// No fatal assertion: CI runners and fresh Macs do not always have the
-    /// Russian layout installed, and aborting the test process helps no one.
-    @discardableResult
-    private func validateMappings() -> Bool {
-        let hasEnglish = cachedSources[.english] != nil
-        let hasRussian = cachedSources[.russian] != nil
-        if !hasEnglish || !hasRussian {
-            print(
-                "Warning: InputSourceManager missing sources after refresh "
-                    + "(english: \(hasEnglish), russian: \(hasRussian))"
-            )
-            return false
-        }
-        return true
-    }
-
     /// Scans available keyboard input sources and caches English and Russian sources.
     func refreshInputSources() {
         lock.lock()
@@ -89,7 +70,6 @@ public final class InputSourceManager: @unchecked Sendable {
                     }
                 }
             }
-        validateMappings()
     }
 
     /// Returns the currently active input source language.
@@ -177,12 +157,11 @@ public final class InputSourceManager: @unchecked Sendable {
         sourceToSelect = cachedSources[language]
         lock.unlock()
 
-        if sourceToSelect == nil {
+        guard let source = sourceToSelect else {
             DispatchQueue.global(qos: .utility).async { [weak self] in self?.refreshInputSources() }
             return false
         }
 
-        let status = TISSelectInputSource(sourceToSelect!)
-        return status == noErr
+        return TISSelectInputSource(source) == noErr
     }
 }
